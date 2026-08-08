@@ -41,7 +41,16 @@ class LatentSourceHead(nn.Module):
 
 
 def _fft_integer_frequencies(size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    return torch.fft.fftfreq(size, d=1.0 / float(size), device=device).to(dtype=dtype)
+    # Reproduce torch.fft.fftfreq(size, d=1/size) == integer frequencies
+    # [0..half-1, -half..-1] with arange/cat only.  The aten::fft_fftfreq extern
+    # kernel records a `device` kwarg during make_fx tracing (even when not
+    # passed) and the AOTInductor loader rejects it ("Unsupported input type
+    # as_device ... argument 2").  Mesh sizes are even.
+    s = int(size)
+    half = s // 2
+    pos = torch.arange(half, dtype=dtype, device=device)
+    neg = torch.arange(half, 0, -1, dtype=dtype, device=device) * (-1.0)
+    return torch.cat([pos, neg])
 
 
 def _safe_vector_norm(x: torch.Tensor, *, dim: int, floor: float) -> torch.Tensor:
@@ -324,7 +333,10 @@ def _gather_source_from_mesh_batched(
 ) -> torch.Tensor:
     channels = int(mesh.size(-1))
     mesh_points = mesh_size * mesh_size * mesh_size
-    flat_mesh = mesh.reshape(-1, channels)
+    # flatten(0, -2) instead of reshape(-1, channels): `mesh` may be a VIEW (e.g.
+    # filtered.real), and reshape(-1, C) on a view exports as floordiv(sym_numel),
+    # which torch.export rejects.  flatten is equivalent row-major and export-clean.
+    flat_mesh = torch.flatten(mesh, 0, -2)
     scaled = frac * float(mesh_size)
     base, stencil_weights = _assignment_weights_from_scaled(scaled, assignment)
     idx = _apply_mesh_boundary(
@@ -1124,7 +1136,9 @@ class MeshLongRangeKernel3D(nn.Module):
                 assignment_offsets=self.assignment_offsets,
                 boundary=self.boundary,
             )
-            return torch.fft.fftn(mesh, dim=(1, 2, 3)).reshape(cell.size(0), -1, field.size(1)).contiguous()
+            # No trailing .contiguous(): the FFT output is already contiguous and
+            # clone(complex, contiguous_format) is rejected by the AOTI loader.
+            return torch.fft.fftn(mesh, dim=(1, 2, 3)).reshape(cell.size(0), -1, field.size(1))
 
         S = _spread_fft(source).reshape(cell.size(0), -1, src_c)
         S_real = S.real
