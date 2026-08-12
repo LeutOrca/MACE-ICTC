@@ -92,6 +92,7 @@ class ForceTrainer:
         weight_decay: float = 0.0,
         optimizer_type: str = "adamw",
         optimizer_param_groups: str = "flat",
+        dispersion_lr: float | None = None,
         adam_beta1: float = 0.9,
         adam_beta2: float = 0.999,
         adam_eps: float = 1e-8,
@@ -173,6 +174,7 @@ class ForceTrainer:
         self.weight_decay = float(weight_decay)
         self.optimizer_type = str(optimizer_type).lower()
         self.optimizer_param_groups = str(optimizer_param_groups or "flat").lower().replace("_", "-")
+        self.dispersion_lr = float(dispersion_lr) if dispersion_lr is not None else 0.0
         if self.optimizer_param_groups not in {"flat", "mace"}:
             raise ValueError("optimizer_param_groups must be 'flat' or 'mace'")
         self.adam_beta1 = float(adam_beta1)
@@ -368,6 +370,7 @@ class ForceTrainer:
             "interactions_no_decay": {"params": [], "weight_decay": 0.0, "lr": lr},
             "products": {"params": [], "weight_decay": weight_decay, "lr": lr},
             "readouts": {"params": [], "weight_decay": 0.0, "lr": lr},
+            "dispersion": {"params": [], "weight_decay": 0.0, "lr": self.dispersion_lr or lr},
             "other_no_decay": {"params": [], "weight_decay": 0.0, "lr": lr},
         }
         seen: set[int] = set()
@@ -389,6 +392,8 @@ class ForceTrainer:
                     key = "interactions_no_decay"
                 else:
                     key = "interactions_decay"
+            elif name.startswith("dispersion."):
+                key = "dispersion"
             else:
                 key = "other_no_decay"
             groups[key]["params"].append(param)
@@ -401,6 +406,20 @@ class ForceTrainer:
         else:
             params = list(self.model.parameters())
             base_weight_decay = weight_decay
+            if self.dispersion_lr > 0.0 and self.dispersion_lr != lr:
+                split = {"base": [], "dispersion": []}
+                seen: set[int] = set()
+                for name, param in self.model.named_parameters():
+                    if not param.requires_grad or id(param) in seen:
+                        continue
+                    seen.add(id(param))
+                    key = "dispersion" if name.startswith("dispersion.") else "base"
+                    split[key].append(param)
+                params = [
+                    dict(name="base", params=split["base"], lr=lr, weight_decay=weight_decay),
+                    dict(name="dispersion", params=split["dispersion"], lr=self.dispersion_lr,
+                         weight_decay=0.0),
+                ]
         kind = str(optimizer_type).lower()
         common = dict(lr=lr, betas=(self.adam_beta1, self.adam_beta2), eps=self.adam_eps,
                       weight_decay=base_weight_decay, amsgrad=bool(amsgrad))

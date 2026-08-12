@@ -722,6 +722,31 @@ def dispersion_neighbor_list(
     return _with_info(result, selected_method="cell")
 
 
+def smooth_cutoff_switch(
+    distances: torch.Tensor,
+    switch_start: float,
+    cutoff: float,
+) -> torch.Tensor:
+    """C2 quintic switch: one below ``switch_start`` and zero at ``cutoff``.
+
+    A non-positive ``switch_start`` disables switching and preserves the
+    historical hard-cutoff behavior exactly.  The polynomial
+    ``1 - 10 x^3 + 15 x^4 - 6 x^5`` has zero first and second derivatives at
+    both endpoints, so energies and radial forces vanish continuously.
+    """
+    start = float(switch_start)
+    stop = float(cutoff)
+    if start <= 0.0:
+        return torch.ones_like(distances)
+    if stop <= start:
+        raise ValueError(
+            f"dispersion switch requires 0 < switch_start < cutoff; "
+            f"got switch_start={start:g}, cutoff={stop:g}"
+        )
+    x = ((distances - start) / (stop - start)).clamp(0.0, 1.0)
+    return 1.0 - 10.0 * x.pow(3) + 15.0 * x.pow(4) - 6.0 * x.pow(5)
+
+
 class PairwiseDispersion(nn.Module):
     def __init__(self, feature_dim: int, hidden_dim: int = 32, r0_floor: float = 0.5):
         super().__init__()
@@ -741,6 +766,8 @@ class PairwiseDispersion(nn.Module):
         edge_src: torch.Tensor,     # [E] sender j
         edge_dst: torch.Tensor,     # [E] receiver i
         edge_lengths: torch.Tensor, # [E] |r_ij|
+        switch_start: float = 0.0,
+        switch_cutoff: float = 0.0,
     ) -> torch.Tensor:
         c6 = F.softplus(self.c6_head(node_feats)).squeeze(-1)               # [N] >0
         r0 = F.softplus(self.r0_head(node_feats)).squeeze(-1) + self.r0_floor  # [N] >0 (Angstrom)
@@ -748,6 +775,10 @@ class PairwiseDispersion(nn.Module):
         r0_ij = r0[edge_src] + r0[edge_dst]
         r6 = edge_lengths.clamp_min(1e-6).pow(6)
         e_edge = -self.s6 * c6_ij / (r6 + r0_ij.pow(6))                     # BJ-damped, attractive
+        if float(switch_start) > 0.0:
+            e_edge = e_edge * smooth_cutoff_switch(
+                edge_lengths, switch_start, switch_cutoff
+            )
         # directed edge list double-counts each pair -> 0.5; partition onto the receiver atom.
         per_atom = node_feats.new_zeros(node_feats.shape[0])
         per_atom.index_add_(0, edge_dst, 0.5 * e_edge)
@@ -1067,44 +1098,52 @@ class ManyBodyDispersionSLQ(nn.Module):
         self.omega_head = nn.Sequential(
             nn.Linear(self.feature_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, 1)
         )
-        # AOTInductor-safe constants as buffers: a buffer moves with module.to(device) and the export
-        # treats it as an on-device input, whereas torch.eye(...,device=) / _harmonic_basis (built on CPU
-        # then .to'd) get const-folded onto CPU -> the GPU Triton kernels can't read them ("cpu tensor"
-        # autotuning failure). Non-persistent: not in the state_dict (no checkpoint-compat change).
         self.register_buffer("_eye3", torch.eye(3, dtype=torch.float64), persistent=False)
         if self.anisotropic_polarizability:
-            # equivariant l=2 readout: channel-mix the l=2 node block -> one l=2 tensor (5D), then
-            # ictd_l2_to_rank2 -> 3x3 traceless symmetric anisotropy; an l=0 gate bounds it for PD.
             self.l2_mix = nn.Linear(self.feature_dim, 1, bias=False)
             self.l2_gate = nn.Linear(self.feature_dim, 1)
-            # 5 basis matrices: ictd_l2_to_rank2(c) == einsum("nk,kij->nij", c, l2_basis) by linearity.
             self.register_buffer(
                 "_l2_basis", ictd_l2_to_rank2(torch.eye(5, dtype=torch.float64)), persistent=False)
         self.coupling_scale = nn.Parameter(torch.tensor(0.03))
         self.beta_raw = nn.Parameter(torch.tensor(1.0))
 
-    def polarizability_factor(self, node_feats: torch.Tensor, l2_feats: torch.Tensor | None) -> torch.Tensor:
+    def polarizability_factor(self, node_feats: torch.Tensor, l2_feats: torch.Tensor | None,
+                              return_diagnostics: bool = False) -> torch.Tensor:
         """Per-atom symmetric positive-definite 3x3 factor B = alpha^{1/2} from the ICTC features.
         Isotropic: B = sqrt(alpha) * I (l=0 only). Anisotropic: B = b0 * (I + D), D = gate * (l=2 -> 3x3
-        traceless) bounded so ||D|| < gate < 1 (PD guaranteed). Equivariant: B(R) = R B R^T."""
+        traceless) bounded so ||D|| < gate < 1 (PD guaranteed). Equivariant: B(R) = R B R^T.
+        If return_diagnostics=True, returns (B, diag_dict)."""
         # b0 = sqrt(alpha_iso): the isotropic code uses wsa=omega*sqrt(alpha), so the factor B=sqrt(alpha)*I.
         b0 = (F.softplus(self.alpha_head(node_feats)).squeeze(-1) + self.alpha_floor).sqrt()  # [N]
         eye = self._eye3.to(node_feats.dtype)                                          # [3,3] on-device buffer
+        diag = {}
         if not self.anisotropic_polarizability or l2_feats is None:
-            return b0.view(-1, 1, 1) * eye                                            # [N,3,3] isotropic
+            B = b0.view(-1, 1, 1) * eye                                                # [N,3,3] isotropic
+            if return_diagnostics:
+                diag["is_anisotropic"] = False
+                diag["l2_norm"] = torch.zeros_like(b0)
+                diag["d_raw_fnorm"] = torch.zeros_like(b0)
+                diag["gate"] = torch.zeros_like(b0)
+                diag["b0"] = b0.detach()
+                diag["B_eigval_min"] = b0.detach()
+                return B, diag
+            return B
         t = self.l2_mix(l2_feats.transpose(1, 2)).squeeze(-1)                          # [N,5] one l=2 tensor
         d_raw = torch.einsum("nk,kij->nij", t, self._l2_basis.to(t.dtype))             # [N,3,3] traceless sym, equivariant
         gate = 0.9 * torch.sigmoid(self.l2_gate(node_feats)).squeeze(-1)              # [N] in (0, 0.9)
-        # SMOOTH Frobenius norm sqrt(sum_sq + eps). torch.norm(...).clamp_min has backward x/||x|| (1st
-        # order) and ~1/||x||^3 (2nd order); clamp_min floors the VALUE but not those backward divisions,
-        # so when d_raw -> 0 (the near-zero-init l2_mix at from-scratch step 0) the force-loss param
-        # gradient (2nd order through this op) blows to NaN and corrupts every weight at optimizer.step().
-        # sqrt(sum_sq + eps) is value-identical for ||d_raw|| >> 1e-6 yet its 1st/2nd-order backward stay
-        # bounded by ~1/sqrt(eps); the floor only touches the unphysical ||d_raw|| -> 0 region (D -> 0 there
-        # anyway). This is the anisotropic-MBD stability fix: forward AND 2nd-order finite for any d_raw.
         dn = (d_raw.flatten(1).pow(2).sum(dim=1) + 1.0e-12).sqrt()                      # [N] smooth ||d_raw||_F
         D = (gate / (1.0 + dn)).view(-1, 1, 1) * d_raw                                 # ||D||_F < gate < 1
-        return b0.view(-1, 1, 1) * (eye + D)                                           # [N,3,3] sym PD
+        B = b0.view(-1, 1, 1) * (eye + D)                                               # [N,3,3] sym PD
+        if return_diagnostics:
+            diag["is_anisotropic"] = True
+            diag["l2_norm"] = l2_feats.norm(dim=-1).mean(dim=-1).detach()               # [N] per-atom mean-l2-norm
+            diag["d_raw_fnorm"] = dn.detach()
+            diag["gate"] = gate.detach()
+            diag["b0"] = b0.detach()
+            B_eig = torch.linalg.eigvalsh(B)
+            diag["B_eigval_min"] = B_eig[:, 0].detach()
+            return B, diag
+        return B
 
     def emit_source(self, node_feats: torch.Tensor, l2_feats: torch.Tensor | None = None) -> torch.Tensor:
         """Deploy path: per-atom MBD source for the C++ solver; the coupled-dipole energy is DEFERRED to
@@ -1619,6 +1658,137 @@ class ManyBodyDispersionSLQ(nn.Module):
             per_atom[idx] = e_graph / m
         return per_atom.unsqueeze(-1)
 
+    def run_diagnostics(
+        self,
+        node_feats: torch.Tensor,
+        batch: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_vec: torch.Tensor,
+        num_graphs: int | None = None,
+        pos: torch.Tensor | None = None,
+        cell: torch.Tensor | None = None,
+        l2_feats: torch.Tensor | None = None,
+        return_localization: bool = False,
+    ) -> dict:
+        """One-shot diagnostic forward: captures l=2/MBD health indicators.
+
+        Returns dict with keys: is_anisotropic, l2_norm_mean, d_raw_fnorm_mean, gate_mean,
+        B_eigval_min_mean, rho_M, pd_guard_triggered, mbd_energy_per_atom, total_energy.
+
+        If return_localization=True, additionally captures per-atom Gershgorin contributions
+        and top per-pair block norms for root-cause PD analysis.
+        """
+        diag: dict[str, float | torch.Tensor] = {}
+        loc_data = {"per_atom_gersh": [], "per_pair_blocks": [], "per_atom_omega": []}
+        with torch.no_grad():
+            B, pol_diag = self.polarizability_factor(node_feats, l2_feats, return_diagnostics=True)
+            diag["is_anisotropic"] = pol_diag["is_anisotropic"]
+            diag["l2_norm_mean"] = float(pol_diag["l2_norm"].mean().cpu())
+            diag["d_raw_fnorm_mean"] = float(pol_diag["d_raw_fnorm"].mean().cpu())
+            diag["gate_mean"] = float(pol_diag["gate"].mean().cpu())
+            diag["B_eigval_min_mean"] = float(pol_diag["B_eigval_min"].mean().cpu())
+
+            # Run forward and capture rho_M / pd_guard
+            rho_list = []
+            pd_triggered = 0
+            alpha = F.softplus(self.alpha_head(node_feats)).squeeze(-1) + self.alpha_floor
+            omega = F.softplus(self.omega_head(node_feats)).squeeze(-1) + self.omega_floor
+            W_factor = omega.view(-1, 1, 1) * B
+            beta = F.softplus(self.beta_raw) + 1.0e-6
+            coupling_scale = self.coupling_scale
+            eye3 = torch.eye(3, dtype=node_feats.dtype, device=node_feats.device)
+
+            energy = self._forward_looped(
+                node_feats, batch, edge_src, edge_dst, edge_vec,
+                num_graphs=num_graphs, pos=pos, cell=cell, l2_feats=l2_feats,
+            )
+            diag["mbd_energy_mean"] = float(energy.mean().cpu())
+            diag["mbd_energy_std"] = float(energy.std().cpu())
+
+            # Per-graph rho(M) estimation: we can only get this from the looper.
+            # For a single-graph diagnostic, we manually call _pd_rho.
+            if num_graphs is None or num_graphs <= 0:
+                num_graphs = int(batch.max().item()) + 1 if batch.numel() else 0
+            for g in range(min(num_graphs, 8)):
+                if num_graphs == 1:
+                    idx = torch.arange(node_feats.shape[0], dtype=torch.long, device=node_feats.device)
+                    m = node_feats.shape[0]
+                    local = None
+                else:
+                    idx = (batch == g).nonzero(as_tuple=True)[0]
+                    m = idx.size(0)
+                    if m <= 0:
+                        continue
+                    local = torch.full((node_feats.shape[0],), -1, dtype=torch.long, device=node_feats.device)
+                    local[idx] = torch.arange(m, dtype=torch.long, device=node_feats.device)
+                    same_graph = (batch[edge_src] == g) & (batch[edge_dst] == g)
+                if m <= 0:
+                    continue
+                es = edge_src
+                ed = edge_dst
+                ev = edge_vec
+                if local is not None:
+                    li = local[ed].clamp_min(0)
+                    lj = local[es].clamp_min(0)
+                else:
+                    li = ed
+                    lj = es
+                r = ev.norm(dim=-1).clamp_min(1.0e-6)
+                rhat = ev / r.unsqueeze(-1)
+                tensor = (3.0 * rhat.unsqueeze(-1) * rhat.unsqueeze(-2) - eye3) / r.pow(3).view(-1, 1, 1)
+                radius = alpha[es].pow(1.0 / 3.0) + alpha[ed].pow(1.0 / 3.0) + 1.0e-6
+                damp = 1.0 - torch.exp(-((r / (beta * radius)).clamp_min(0.0)).pow(6))
+                scal = coupling_scale * damp
+                blocks = scal.view(-1, 1, 1) * torch.matmul(torch.matmul(W_factor[ed], tensor), W_factor[es])
+                omega_local = omega[idx]
+
+                # --- Localization: per-atom Gershgorin contributions ---
+                enorm = blocks.reshape(blocks.shape[0], -1).norm(dim=-1)  # [E] ||block_e||_F
+                oi = omega[es].clamp_min(1.0e-6)
+                oj = omega[ed].clamp_min(1.0e-6)
+                rowsum = omega.new_zeros(m)
+                rowsum.scatter_add_(0, li, enorm / oj)
+                rowsum.scatter_add_(0, lj, enorm / oi)
+                gersh_local = rowsum / omega_local.clamp_min(1.0e-6)  # [m] per-atom row norm / Omega
+
+                # --- Localization: top per-pair contributions ---
+                block_norm = enorm  # ||block_e||_F
+                pair_contrib = block_norm / (omega_local[li] * omega_local[lj]).clamp_min(1.0e-12)
+
+                loc_data["per_atom_gersh"].append(gersh_local.cpu().numpy())
+                loc_data["per_atom_omega"].append(omega_local.cpu().numpy())
+                loc_data["per_pair_blocks"].append({
+                    "li": li.cpu().numpy(), "lj": lj.cpu().numpy(),
+                    "dist": r.cpu().numpy(), "block_norm": block_norm.cpu().numpy(),
+                    "pair_contrib": pair_contrib.cpu().numpy(),
+                })
+                # --- End localization ---
+
+                matvec_fn = self._build_matvec(
+                    omega_local=omega_local, alpha_local=alpha[idx],
+                    li=li, lj=lj, blocks=blocks,
+                    pos_local=None if pos is None else pos.index_select(0, idx),
+                    cell=None if cell is None else cell[g],
+                    coupling_scale=coupling_scale, pme_kernel=None,
+                    w_local=W_factor.index_select(0, idx),
+                )
+                probes = self._make_probes(m, device=node_feats.device, dtype=node_feats.dtype)
+                n_probe = probes.size(0)
+                if self.pd_rescale and n_probe > 0:
+                    rho = self._pd_rho(matvec_fn, omega_local.view(1, -1, 1), probes)
+                    rho_val = float(rho.max().cpu())
+                    rho_list.append(rho_val)
+                    if rho_val >= (1.0 - self.pd_margin):
+                        pd_triggered += 1
+            diag["rho_M_max"] = float(max(rho_list)) if rho_list else 0.0
+            diag["rho_M_mean"] = float(sum(rho_list) / len(rho_list)) if rho_list else 0.0
+            diag["pd_guard_triggered"] = pd_triggered
+            diag["n_graphs_checked"] = len(rho_list)
+        if return_localization:
+            diag["localization"] = loc_data
+        return diag
+
     def forward(
         self,
         node_feats: torch.Tensor,
@@ -1896,6 +2066,7 @@ class LongRangeDispersion(nn.Module):
         mode: str = "pairwise-c6",
         hidden_dim: int = 32,
         cutoff: float = 8.0,
+        switch_start: float = 0.0,
         pbc: bool = True,
         neighbor_method: str = "auto",
         bruteforce_threshold: int = 1024,
@@ -1919,6 +2090,15 @@ class LongRangeDispersion(nn.Module):
                 f"supported modes: {sorted(self.SUPPORTED_MODES)}"
             )
         self.cutoff = float(cutoff)
+        self.switch_start = float(switch_start)
+        if self.switch_start < 0.0:
+            raise ValueError("dispersion switch_start must be >= 0")
+        if self.switch_start > 0.0 and not (
+            self.cutoff > self.switch_start
+        ):
+            raise ValueError(
+                "dispersion switch requires 0 < switch_start < cutoff"
+            )
         self.pbc = bool(pbc)
         self.neighbor_method = str(neighbor_method)
         if self.neighbor_method not in self.SUPPORTED_NEIGHBOR_METHODS:
@@ -2031,7 +2211,17 @@ class LongRangeDispersion(nn.Module):
             d_src, d_dst, d_len, d_vec = edge_src, edge_dst, edge_lengths, edge_vec
 
         if self.mode == "pairwise-c6":
-            return self.term(node_feats, d_src, d_dst, d_len)
+            return self.term(
+                node_feats,
+                d_src,
+                d_dst,
+                d_len,
+                switch_start=self.switch_start,
+                # ``cutoff_value == 0`` means that the caller supplied an
+                # explicit, already-cut edge list.  The switching polynomial
+                # must still use the physical model cutoff stored here.
+                switch_cutoff=self.cutoff,
+            )
         if self.mode == "mbd":
             if d_vec is None:
                 raise ValueError("MBD dispersion requires edge_vec or cutoff-based neighbor construction")
@@ -2170,6 +2360,7 @@ def build_long_range_dispersion(
     feature_dim: int,
     hidden_dim: int = 32,
     cutoff: float = 8.0,
+    switch_start: float = 0.0,
     pbc: bool = True,
     neighbor_method: str = "auto",
     bruteforce_threshold: int = 1024,
@@ -2193,6 +2384,7 @@ def build_long_range_dispersion(
         mode=mode,
         hidden_dim=hidden_dim,
         cutoff=cutoff,
+        switch_start=switch_start,
         pbc=pbc,
         neighbor_method=neighbor_method,
         bruteforce_threshold=bruteforce_threshold,

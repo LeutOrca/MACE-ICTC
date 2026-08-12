@@ -2142,6 +2142,7 @@ class PureCartesianICTDFix(nn.Module):
         long_range_dispersion: bool = False,
         long_range_dispersion_mode: str | None = None,
         dispersion_cutoff: float = 8.0,
+        dispersion_switch_start: float = 0.0,
         dispersion_max_num_neighbors: int | None = None,
         dispersion_neighbor_method: str = "auto",
         dispersion_bruteforce_threshold: int = 1024,
@@ -2676,6 +2677,7 @@ class PureCartesianICTDFix(nn.Module):
         )
         self.long_range_dispersion = self.long_range_dispersion_mode != "none"
         self.dispersion_cutoff = float(dispersion_cutoff)
+        self.dispersion_switch_start = float(dispersion_switch_start)
         if dispersion_max_num_neighbors is not None and int(dispersion_max_num_neighbors) < 0:
             raise ValueError("dispersion_max_num_neighbors must be >= 0 or None")
         self.dispersion_max_num_neighbors = (
@@ -2699,6 +2701,7 @@ class PureCartesianICTDFix(nn.Module):
             mode=self.long_range_dispersion_mode,
             feature_dim=self.channels,
             cutoff=self.dispersion_cutoff,
+            switch_start=self.dispersion_switch_start,
             pbc=self.dispersion_pbc,
             neighbor_method=self.dispersion_neighbor_method,
             bruteforce_threshold=self.dispersion_bruteforce_threshold,

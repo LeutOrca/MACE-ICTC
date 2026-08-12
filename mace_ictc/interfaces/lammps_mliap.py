@@ -1242,6 +1242,7 @@ class LAMMPS_MLIAP_MFF(MLIAPUnified):
             )
         )
         dispersion_cutoff = float(arch_meta.get("dispersion_cutoff", 10.0))
+        dispersion_switch_start = float(arch_meta.get("dispersion_switch_start", 0.0))
         dispersion_max_num_neighbors_raw = arch_meta.get("dispersion_max_num_neighbors", None)
         dispersion_max_num_neighbors = (
             None
@@ -1603,6 +1604,7 @@ class LAMMPS_MLIAP_MFF(MLIAPUnified):
                 long_range_max_multipole_l=long_range_max_multipole_l,
                 long_range_dispersion_mode=long_range_dispersion_mode,
                 dispersion_cutoff=dispersion_cutoff,
+                dispersion_switch_start=dispersion_switch_start,
                 dispersion_max_num_neighbors=dispersion_max_num_neighbors,
                 dispersion_neighbor_method=dispersion_neighbor_method,
                 dispersion_bruteforce_threshold=dispersion_bruteforce_threshold,

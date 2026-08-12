@@ -364,6 +364,7 @@ def build_baseline_model(
     long_range_multipole_gate_init: float = 0.1,
     long_range_dispersion_mode: str = "none",
     dispersion_cutoff: float = 8.0,
+    dispersion_switch_start: float = 0.0,
     dispersion_max_num_neighbors: int | None = None,
     dispersion_neighbor_method: str = "auto",
     dispersion_bruteforce_threshold: int = 1024,
@@ -440,6 +441,7 @@ def build_baseline_model(
         long_range_multipole_gate_init=long_range_multipole_gate_init,
         long_range_dispersion_mode=long_range_dispersion_mode,
         dispersion_cutoff=dispersion_cutoff,
+        dispersion_switch_start=dispersion_switch_start,
         dispersion_max_num_neighbors=dispersion_max_num_neighbors,
         dispersion_neighbor_method=dispersion_neighbor_method,
         dispersion_bruteforce_threshold=dispersion_bruteforce_threshold,
@@ -557,6 +559,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dispersion-cutoff", type=float, default=8.0,
                     help="Cutoff (A) for the long-range dispersion neighbor list. ~8 gives ~5%% MBD-energy "
                          "convergence (energy decays ~1/r^6). Use 0 to reuse the input edge list.")
+    ap.add_argument("--dispersion-switch-start", type=float, default=0.0,
+                    help="Start (A) of the C2 dispersion switching interval. 0 disables switching; "
+                         "when enabled it must be smaller than --dispersion-cutoff.")
     ap.add_argument("--dispersion-max-num-neighbors", type=int, default=0,
                     help="Optional max neighbors per atom for torch_cluster dispersion radius search. "
                          "0 estimates a conservative cap from density and cutoff.")
@@ -618,6 +623,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--optimizer", default="adamw", choices=["adamw", "adam"])
     ap.add_argument("--optimizer-param-groups", default="flat", choices=["flat", "mace"],
                     help="Use flat AdamW groups or MACE-style decay/no-decay module groups.")
+    ap.add_argument("--dispersion-lr", type=float, default=None,
+                    help="Separate learning rate for the long-range dispersion module "
+                         "(parameters under ``dispersion.*``). Default: same as --lr.")
     ap.add_argument("--adam-beta1", type=float, default=0.9)
     ap.add_argument("--adam-beta2", type=float, default=0.999)
     ap.add_argument("--adam-eps", type=float, default=1e-8)
@@ -884,6 +892,10 @@ def main(argv=None):
                 raise ValueError("--long-range-max-multipole-l > 0 requires --long-range-mesh-fft-full-ewald")
     if args.long_range_dispersion_mode != "none" and args.dispersion_cutoff < 0:
         raise ValueError("--dispersion-cutoff must be >= 0")
+    if args.dispersion_switch_start < 0:
+        raise ValueError("--dispersion-switch-start must be >= 0")
+    if args.dispersion_switch_start > 0 and args.dispersion_cutoff <= args.dispersion_switch_start:
+        raise ValueError("--dispersion-cutoff must be > --dispersion-switch-start when switching is enabled")
     if int(args.dispersion_max_num_neighbors) < 0:
         raise ValueError("--dispersion-max-num-neighbors must be >= 0")
     if int(args.dispersion_bruteforce_threshold) < 0:
@@ -973,6 +985,7 @@ def main(argv=None):
         long_range_multipole_gate_init=args.long_range_multipole_gate_init,
         long_range_dispersion_mode=args.long_range_dispersion_mode,
         dispersion_cutoff=args.dispersion_cutoff,
+        dispersion_switch_start=args.dispersion_switch_start,
         dispersion_max_num_neighbors=(
             int(args.dispersion_max_num_neighbors) if int(args.dispersion_max_num_neighbors) > 0 else None
         ),
@@ -1109,6 +1122,7 @@ def main(argv=None):
         long_range_dispersion_mode=args.long_range_dispersion_mode,
         long_range_dispersion=bool(args.long_range_dispersion_mode != "none"),
         dispersion_cutoff=float(args.dispersion_cutoff),
+        dispersion_switch_start=float(args.dispersion_switch_start),
         dispersion_max_num_neighbors=(
             int(args.dispersion_max_num_neighbors) if int(args.dispersion_max_num_neighbors) > 0 else None
         ),
@@ -1135,6 +1149,7 @@ def main(argv=None):
         atomic_energy_keys=aek, atomic_energy_values=aev,
         learning_rate=args.lr, min_learning_rate=args.min_lr, weight_decay=args.weight_decay,
         optimizer_type=args.optimizer, optimizer_param_groups=args.optimizer_param_groups,
+        dispersion_lr=args.dispersion_lr,
         adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2,
         adam_eps=args.adam_eps, amsgrad=args.amsgrad, lr_scheduler=args.lr_scheduler,
         warmup_batches=args.warmup_batches, warmup_start_ratio=args.warmup_start_ratio,

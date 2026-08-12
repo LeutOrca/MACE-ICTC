@@ -42,6 +42,10 @@ class MyE3NNCalculator(Calculator):
         atomic_energies_dict: Mapping from atomic number (int) to E0 (float).
         device: Torch device.
         max_radius: Neighbour-search cutoff (Å).
+        dispersion_radius: Optional independent neighbour-search cutoff (Å)
+            for long-range dispersion/MBD edges. When set, the calculator
+            builds a second graph and passes it through the model's explicit
+            ``dispersion_edge_*`` interface.
         external_tensor: Optional external field tensor for models trained
             with ``--external-tensor-rank``.  Shape ``(rank_dim,)`` or
             ``(1, rank_dim)`` on *device*.  ``None`` for non-field models.
@@ -59,6 +63,7 @@ class MyE3NNCalculator(Calculator):
         atomic_energies_dict: Dict[int, float],
         device: torch.device,
         max_radius: float,
+        dispersion_radius: Optional[float] = None,
         external_tensor: Optional[torch.Tensor] = None,
         fidelity_id: Optional[int] = None,
         return_physical_tensors: bool = False,
@@ -68,6 +73,7 @@ class MyE3NNCalculator(Calculator):
         self.model = model
         self.device = device
         self.max_radius = max_radius
+        self.dispersion_radius = dispersion_radius
         self.external_tensor = external_tensor
         self.fidelity_id = fidelity_id
         self.return_physical_tensors = return_physical_tensors
@@ -129,6 +135,21 @@ class MyE3NNCalculator(Calculator):
 
         # Build forward kwargs — only pass what the model accepts
         fwd_kwargs: Dict[str, Any] = {}
+        if self.dispersion_radius is not None:
+            (
+                dispersion_edge_src,
+                dispersion_edge_dst,
+                dispersion_edge_shifts,
+            ) = radius_graph_pbc_gpu(
+                pos, self.dispersion_radius, cell, pbc=pbc
+            )
+            fwd_kwargs.update(
+                {
+                    "dispersion_edge_src": dispersion_edge_src,
+                    "dispersion_edge_dst": dispersion_edge_dst,
+                    "dispersion_edge_shifts": dispersion_edge_shifts,
+                }
+            )
         if self.external_tensor is not None:
             external_specs = getattr(self.model, "external_tensor_specs", None)
             if external_specs and isinstance(self.external_tensor, Mapping):

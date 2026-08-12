@@ -32,5 +32,17 @@ checkpoint/
 *.log
 !benchmarks/paper/**/*.log
 
+# Local datasets, experiment outputs, and cluster scratch files
+/0-data/
+/00-test-data/
+/2-analysis/
+/artifacts/
+/debug/
+/logs/
+/slurm-*.out
+/stdout
+/*.patch
+scripts/*.pre-*
+
 # OS
 .DS_Store

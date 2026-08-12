@@ -24,6 +24,7 @@ from mace_ictc.models.dispersion import (
     dispersion_mode_uses_cutoff_edges,
     dispersion_training_graph_rule,
     normalize_dispersion_edges,
+    smooth_cutoff_switch,
 )
 from mace_ictc.models.long_range import (
     _build_assignment_offsets,
@@ -80,6 +81,54 @@ def test_dispersion_physics():
     lengths_r = (pos_r[dst] - pos_r[src]).norm(dim=-1)
     e_r = disp(feats, src, dst, lengths_r).sum()
     assert torch.allclose(e.detach(), e_r, atol=1e-10), "not rotation/translation invariant"
+
+
+def test_smooth_cutoff_switch_is_c2_and_has_expected_values():
+    dtype = torch.float64
+    distances = torch.tensor([8.0, 10.0, 11.0, 12.0, 13.0], dtype=dtype)
+    weights = smooth_cutoff_switch(distances, switch_start=10.0, cutoff=12.0)
+    expected = torch.tensor([1.0, 1.0, 0.5, 0.0, 0.0], dtype=dtype)
+    assert torch.allclose(weights, expected, atol=1.0e-14, rtol=0.0)
+
+    for endpoint in (10.0, 12.0):
+        r = torch.tensor(endpoint, dtype=dtype, requires_grad=True)
+        value = smooth_cutoff_switch(r, switch_start=10.0, cutoff=12.0)
+        first = torch.autograd.grad(value, r, create_graph=True)[0]
+        second = torch.autograd.grad(first, r)[0]
+        assert abs(float(first)) < 1.0e-14
+        assert abs(float(second)) < 1.0e-14
+
+    disabled = smooth_cutoff_switch(distances, switch_start=0.0, cutoff=0.0)
+    assert torch.equal(disabled, torch.ones_like(distances))
+
+
+def test_pairwise_switch_preserves_legacy_default_and_vanishes_at_cutoff():
+    dtype = torch.float64
+    torch.manual_seed(17)
+    disp = PairwiseDispersion(feature_dim=6).to(dtype)
+    feats = torch.randn(2, 6, dtype=dtype)
+    src = torch.tensor([0, 1], dtype=torch.long)
+    dst = torch.tensor([1, 0], dtype=torch.long)
+    lengths = torch.tensor([11.0, 11.0], dtype=dtype)
+
+    legacy = disp(feats, src, dst, lengths)
+    explicitly_disabled = disp(
+        feats, src, dst, lengths, switch_start=0.0, switch_cutoff=12.0
+    )
+    assert torch.equal(legacy, explicitly_disabled)
+
+    midpoint = disp(
+        feats, src, dst, lengths, switch_start=10.0, switch_cutoff=12.0
+    )
+    assert torch.allclose(midpoint, 0.5 * legacy, atol=1.0e-14, rtol=1.0e-14)
+
+    at_cutoff = torch.tensor([12.0, 12.0], dtype=dtype, requires_grad=True)
+    energy = disp(
+        feats, src, dst, at_cutoff, switch_start=10.0, switch_cutoff=12.0
+    ).sum()
+    (radial_grad,) = torch.autograd.grad(energy, at_cutoff)
+    assert abs(float(energy)) < 1.0e-14
+    assert radial_grad.abs().max().item() < 1.0e-14
 
 
 def test_long_range_dispersion_wrapper_matches_pairwise_edge_mode():

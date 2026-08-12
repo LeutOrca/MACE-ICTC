@@ -57,6 +57,7 @@ DEFAULT_MODEL_ARCHITECTURE: dict[str, Any] = {
     "long_range_dispersion_mode": "none",
     "long_range_dispersion": False,
     "dispersion_cutoff": 10.0,
+    "dispersion_switch_start": 0.0,
     "dispersion_max_num_neighbors": None,
     "dispersion_neighbor_method": "auto",
     "dispersion_bruteforce_threshold": 1024,
@@ -693,6 +694,24 @@ def resolve_model_architecture(
             DEFAULT_MODEL_ARCHITECTURE["dispersion_cutoff"],
         )
     )
+    resolved["dispersion_switch_start"] = float(
+        _resolve_value(
+            overrides,
+            checkpoint,
+            arch_meta,
+            "dispersion_switch_start",
+            DEFAULT_MODEL_ARCHITECTURE["dispersion_switch_start"],
+        )
+    )
+    if resolved["dispersion_switch_start"] < 0.0:
+        raise ValueError("dispersion_switch_start must be >= 0")
+    if (
+        resolved["dispersion_switch_start"] > 0.0
+        and resolved["dispersion_cutoff"] <= resolved["dispersion_switch_start"]
+    ):
+        raise ValueError(
+            "dispersion_cutoff must be greater than dispersion_switch_start"
+        )
     dispersion_max_num_neighbors = _resolve_value(
         overrides,
         checkpoint,
