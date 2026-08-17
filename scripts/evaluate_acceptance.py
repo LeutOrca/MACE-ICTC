@@ -20,8 +20,8 @@ from ase.io import read
 sys.path.insert(0, "scripts")
 from evaluate_remote_force_models import load_calculator
 
-DATA = "0-data/public/graphene-colabfit-PRB2019/vasp-residual"
-CKPT = "0-data/public/graphene-colabfit-PRB2019/checkpoints"
+DATA = "../data/mace-ictc/public/graphene-colabfit-PRB2019/vasp-residual"
+CKPT = "../data/mace-ictc/public/graphene-colabfit-PRB2019/checkpoints"
 HELDOUT = ["src07", "src08", "src09"]
 
 

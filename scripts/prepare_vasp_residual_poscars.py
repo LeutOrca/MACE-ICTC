@@ -17,11 +17,12 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 
-SRC_XYZ = "/public/home/sps-xia/bjxiao/0625-mace-ictc/MACE-ICTC/0-data/public/graphene-colabfit-PRB2019/frames_all.xyz"
-CONVERTER = "/public/home/sps-xia/bjxiao/test-xia/XYZ2vasp_Triclinic_autoall.py"
+_REPO = Path(__file__).resolve().parents[1]
+SRC_XYZ = _REPO.parent / "data" / "mace-ictc" / "public" / "graphene-colabfit-PRB2019" / "frames_all.xyz"
 
 # per-system cell: (a, b, c) + gamma (deg). Only bilayer used here.
 SYSTEM_CELLS = {
@@ -113,7 +114,12 @@ def main():
     ap.add_argument("--n-source", type=int, default=N_SOURCE)
     ap.add_argument("--seps", nargs="+", type=float, default=SEP_TARGETS)
     ap.add_argument("--only-xyz", action="store_true", help="only write plain xyz, skip POSCAR conversion")
+    ap.add_argument("--converter", default=None,
+                    help="path to XYZ2vasp_Triclinic_autoall.py (required unless --only-xyz)")
     args = ap.parse_args()
+
+    if not args.only_xyz and not args.converter:
+        raise SystemExit("--converter <path-to-XYZ2vasp_Triclinic_autoall.py> is required for POSCAR conversion")
 
     os.makedirs(args.out_dir, exist_ok=True)
     xyz_dir = os.path.join(args.out_dir, "xyzs")
@@ -126,7 +132,7 @@ def main():
 
     # converter script with this system's cell (one script per dir; all xyz in cwd converted)
     conv_path = os.path.join(xyz_dir, "XYZ2vasp_Triclinic_autoall.py")
-    shutil.copy(CONVERTER, conv_path)
+    shutil.copy(args.converter, conv_path)
     text = open(conv_path).read()
     text = re.sub(
         r"Cellabc=np\.array\(\[[^\]]*\]\)",

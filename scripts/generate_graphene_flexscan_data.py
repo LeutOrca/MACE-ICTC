@@ -607,7 +607,7 @@ def merge_and_preprocess(data_dir: Path, args) -> None:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data-dir", default="0-data/real/graphene-flexscan")
+    ap.add_argument("--data-dir", default="../data/mace-ictc/real/graphene-flexscan")
     ap.add_argument("--cp2k-bin", default=DEFAULT_CP2K_BIN)
     ap.add_argument("--cp2k-home", default=DEFAULT_CP2K_HOME)
     ap.add_argument("--dftd3-dat", default=DEFAULT_DFTD3_DAT)

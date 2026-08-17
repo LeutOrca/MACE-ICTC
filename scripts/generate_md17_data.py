@@ -6,7 +6,7 @@ saves as extended XYZ, then preprocesses to H5 format for training.
 
 Usage:
     conda activate ictc
-    python scripts/generate_md17_data.py --n-steps 200 --data-dir 0-data/real/md17-benzene
+    python scripts/generate_md17_data.py --n-steps 200 --data-dir ../data/mace-ictc/real/md17-benzene
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def parse_hin(hin):
     ap.add_argument("--n-train", type=int, default=160)
     ap.add_argument("--n-val", type=int, default=40)
     ap.add_argument("--max-radius", type=float, default=5.0)
-    ap.add_argument("--data-dir", default="0-data/real/md17-benzene")
+    ap.add_argument("--data-dir", default="../data/mace-ictc/real/md17-benzene")
     ap.add_argument("--seed", type=int, default=42)
     return ap.parse_args(hin)
 

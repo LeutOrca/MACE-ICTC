@@ -5,7 +5,7 @@ Uses ASE to build crystal structures, then GFN2-xTB (via tblite) for energy/forc
 on short NVE MD trajectories. 5 systems, ~65 frames each, ~325 total.
 
 Systems: CO2, benzene, naphthalene, anthracene, ice Ih
-Output: 00-test-data/mol-crystals/{xyz, processed_*.h5}
+Output: ../data/mace-ictc-test/mol-crystals/{xyz, processed_*.h5}
 
 Usage:
     conda activate ictc
@@ -317,7 +317,7 @@ def preprocess_merged(data_dir, max_radius=5.0):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data-dir", default="00-test-data/mol-crystals")
+    ap.add_argument("--data-dir", default="../data/mace-ictc-test/mol-crystals")
     ap.add_argument("--n-steps", type=int, default=500, help="MD steps per system")
     ap.add_argument("--n-train-per", type=int, default=50, help="train frames per system")
     ap.add_argument("--n-val-per", type=int, default=15, help="val frames per system")

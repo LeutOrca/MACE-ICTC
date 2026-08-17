@@ -8,8 +8,8 @@ for coupling matrix non-positive-definiteness.
 Usage:
     conda activate ictc
     python scripts/localize_pd_root.py \
-        --checkpoint 2-analysis/1-train/real/mol-crystals/mbd_eager_200ep/model.pth \
-        --data-dir 00-test-data/mol-crystals
+        --checkpoint ../archive/1-train-real-20260627/mol-crystals/mbd_eager_200ep/model.pth \
+        --data-dir ../data/mace-ictc-test/mol-crystals
 """
 from __future__ import annotations
 

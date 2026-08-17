@@ -9,7 +9,7 @@ Systems: benzene (C6H6, 12 atoms), ethanol (C2H5OH, 9 atoms),
 
 Usage:
     conda activate ictc
-    python scripts/generate_multisystem_data.py --n-steps 200 --data-dir 0-data/real/md17-multi
+    python scripts/generate_multisystem_data.py --n-steps 200 --data-dir ../data/mace-ictc/real/md17-multi
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def parse_args(argv):
     ap.add_argument("--n-train-per", type=int, default=40)
     ap.add_argument("--n-val-per", type=int, default=10)
     ap.add_argument("--max-radius", type=float, default=5.0)
-    ap.add_argument("--data-dir", default="0-data/real/md17-multi")
+    ap.add_argument("--data-dir", default="../data/mace-ictc/real/md17-multi")
     ap.add_argument("--seed", type=int, default=42)
     return ap.parse_args(argv)
 
