@@ -19,9 +19,13 @@ Only dispersion.* parameters receive gradients.
 from __future__ import annotations
 
 import argparse
+import copy
+import csv
+import json
 import logging
 import math
 import os
+from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
@@ -43,14 +47,39 @@ def _smooth_l1(pred, target, beta=0.5):
     return torch.nn.functional.smooth_l1_loss(pred, target, beta=beta)
 
 
+RESIDUAL_MODES = ("c6", "mbd-isotropic", "mbd-anisotropic")
+
+
+def configure_residual_trainability(model):
+    """Freeze the backbone and return the dispersion-only parameters."""
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad_(name.startswith("dispersion."))
+    return [parameter for parameter in model.parameters() if parameter.requires_grad]
+
+
+def require_explicit_dispersion_edges(batch):
+    extras = batch[10] if len(batch) > 10 else {}
+    names = ("dispersion_edge_src", "dispersion_edge_dst", "dispersion_edge_shifts")
+    missing = [name for name in names if name not in extras]
+    if missing:
+        raise RuntimeError(
+            "residual dispersion training requires explicit H5 dispersion_edge_*; "
+            f"missing {missing} (dynamic/short-edge fallback is forbidden)"
+        )
+    return tuple(extras[name] for name in names)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--train-prefix", default="train")
     ap.add_argument("--val-prefix", default="val")
     ap.add_argument("--backbone-checkpoint", required=True, help="frozen short-range backbone (model_sr.pth)")
-    ap.add_argument("--mode", choices=["c6", "mbd"], default="c6")
+    ap.add_argument("--mode", choices=RESIDUAL_MODES, default="c6")
     ap.add_argument("--checkpoint", default="model_disp_residual.pth")
+    ap.add_argument("--final-checkpoint", default=None)
+    ap.add_argument("--metrics-csv", default=None)
+    ap.add_argument("--diagnostics-dir", default=None)
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -70,10 +99,8 @@ def main(argv=None):
                     help="initialize c6_head final bias so softplus(bias)~c6_prior")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--shuffle", action="store_true",
-                    help="shuffle train loader (default False: keep source-grouped order so "
-                    "per-batch mean-removal == per-source mean-removal; set batch_size to the "
-                    "per-source frame count, e.g. 11)")
+    ap.add_argument("--shuffle", action=argparse.BooleanOptionalAction, default=True,
+                    help="shuffle training graphs (default true, matching backbone training)")
     ap.add_argument("--shuffle-label", action="store_true",
                     help="control: permute energy labels within each batch (labels no longer "
                     "match structures -> a working dispersion channel must fail)")
@@ -81,6 +108,11 @@ def main(argv=None):
                     help="control: freeze c6/r0 heads at the C6-prior init, train only s6")
     ap.add_argument("--log-interval", type=int, default=20)
     ap.add_argument("--num-workers", type=int, default=1)
+    ap.add_argument("--expected-backbone-force-rmse", type=float, default=None,
+                    help="Abort before training unless a full validation pass reproduces this RMSE.")
+    ap.add_argument("--backbone-rmse-tolerance", type=float, default=1e-3)
+    ap.add_argument("--preflight-only", action="store_true",
+                    help="Run graph/checkpoint/backbone parity validation and exit before optimization.")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -132,6 +164,14 @@ def main(argv=None):
         "--device", "cpu",
         "--scaling", "rms_forces_scaling",
     ]
+    if args.mode == "mbd-anisotropic":
+        model_args.append("--mbd-anisotropic")
+    if args.mode.startswith("mbd-"):
+        model_args.extend([
+            "--mbd-operator-backend", "edge_sparse",
+            "--dispersion-slq-num-probes", "8",
+            "--dispersion-slq-lanczos-steps", "16",
+        ])
     m_args = parser.parse_args(model_args)
     from mace_ictc.cli.train_mbd_monitor import (
         build_model_from_args as _bma,
@@ -148,11 +188,16 @@ def main(argv=None):
     )
     print(f"[residual] avg_num_neighbors={ann:.4f} scale={scale:.6f} shift={shift:.6f}")
     model = _bma(m_args, device, torch.float64, ann, scale, shift, keys)
-    model.load_state_dict(sd, strict=False)  # dispersion head starts fresh
+    missing, unexpected = model.load_state_dict(sd, strict=False)  # dispersion head starts fresh
+    invalid_missing = [name for name in missing if not name.startswith("dispersion.")]
+    if invalid_missing or unexpected:
+        raise RuntimeError(
+            f"backbone checkpoint mismatch: non-dispersion missing={invalid_missing}, "
+            f"unexpected={unexpected}"
+        )
     model.to(device)
 
     # ---- backbone-only twin (no dispersion) for residual computation ----
-    import copy
     backbone_model = copy.deepcopy(model)
     backbone_model.dispersion = None  # remove dispersion term entirely
     backbone_model.to(device)
@@ -160,15 +205,9 @@ def main(argv=None):
         p.requires_grad_(False)
 
     # ---- freeze backbone, keep dispersion trainable ----
-    n_back, n_disp = 0, 0
-    for name, p in model.named_parameters():
-        if name.startswith("dispersion."):
-            p.requires_grad_(True)
-            n_disp += 1
-        else:
-            p.requires_grad_(False)
-            n_back += 1
-    opt_params = [p for p in model.parameters() if p.requires_grad]
+    opt_params = configure_residual_trainability(model)
+    n_disp = sum(1 for name, p in model.named_parameters() if name.startswith("dispersion.") and p.requires_grad)
+    n_back = sum(1 for name, p in model.named_parameters() if not name.startswith("dispersion.") and not p.requires_grad)
     print(f"[residual] frozen {n_back} backbone params, {n_disp} dispersion params trainable")
 
     # ---- data ----
@@ -181,6 +220,9 @@ def main(argv=None):
                             num_workers=args.num_workers, collate_fn=collate_fn_h5,
                             pin_memory=(device.type == "cuda"))
     optimizer = torch.optim.AdamW(opt_params, lr=args.lr)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, factor=0.8, patience=50, min_lr=1e-6
+    )
 
     if args.c6_prior is not None:
         with torch.no_grad():
@@ -203,10 +245,10 @@ def main(argv=None):
         print(f"[residual] freeze-head control: trainable = "
               f"{[pn for pn, p in model.named_parameters() if p.requires_grad]}")
 
-    def forward_full(batch):
+    def forward_full(batch, *, training):
         (pos, A, batch_idx, force_ref, target_energy, edge_src, edge_dst,
          edge_shifts, cell, stress) = batch[:10]
-        extras = batch[10] if len(batch) > 10 else {}
+        disp_src, disp_dst, disp_shifts = require_explicit_dispersion_edges(batch)
         pos = pos.to(device).requires_grad_(True)
         A = A.to(device)
         batch_idx = batch_idx.to(device)
@@ -214,10 +256,11 @@ def main(argv=None):
         target_energy = target_energy.to(device)
         cell = cell.to(device)
         edge_src, edge_dst, edge_shifts = edge_src.to(device), edge_dst.to(device), edge_shifts.to(device)
-        fwd = {}
-        for k in ("dispersion_edge_src", "dispersion_edge_dst", "dispersion_edge_shifts"):
-            if extras and k in extras:
-                fwd[k] = extras[k].to(device)
+        fwd = {
+            "dispersion_edge_src": disp_src.to(device),
+            "dispersion_edge_dst": disp_dst.to(device),
+            "dispersion_edge_shifts": disp_shifts.to(device),
+        }
         out = model(pos, A, batch_idx, edge_src, edge_dst, edge_shifts, cell, **fwd)
         E_per_atom = out[0] if isinstance(out, tuple) else out
         E_conv_mol = _mol_sum(E_per_atom, batch_idx)
@@ -225,14 +268,18 @@ def main(argv=None):
                           dtype=pos.dtype, device=device)
         E0_mol = _mol_sum(E0, batch_idx)
         E_total = E_conv_mol + E0_mol
-        F_pred = -torch.autograd.grad(E_total.sum(), pos, create_graph=True)[0]
+        F_pred = -torch.autograd.grad(E_total.sum(), pos, create_graph=training)[0]
         return E_total, F_pred, (pos, A, batch_idx, force_ref, target_energy, cell)
 
     def run_epoch(loader, training):
         model.train(training)
-        run = {"loss": 0.0, "n": 0}
+        run = {"loss": 0.0, "energy_loss": 0.0, "force_loss": 0.0,
+               "total_energy_sq": 0.0, "backbone_energy_sq": 0.0,
+               "total_force_sq": 0.0, "backbone_force_sq": 0.0,
+               "lr_energy_sq": 0.0, "lr_force_sq": 0.0,
+               "energy_n": 0, "force_n": 0, "n": 0, "grad_norm": 0.0}
         for i, batch in enumerate(loader):
-            E_total, F_pred, ctx = forward_full(batch)
+            E_total, F_pred, ctx = forward_full(batch, training=training)
             pos, A, batch_idx, force_ref, target_energy, cell = ctx
 
             with torch.enable_grad():
@@ -250,7 +297,9 @@ def main(argv=None):
 
             num_atoms_per_mol = _mol_sum(torch.ones_like(batch_idx), batch_idx)
             # targets are per-atom averaged in this pipeline (y == raw_E / natoms)
-            E_res_target = (target_energy - E0_mol_total.detach() / num_atoms_per_mol).detach()
+            # H5 ``y`` is total graph energy.  Form the total residual first,
+            # then normalize per atom exactly as ForceTrainer does.
+            E_res_target = ((target_energy - E0_mol_total.detach()) / num_atoms_per_mol).detach()
             F_res_target = (force_ref - F0).detach()
             E_disp_pred = (E_total - E0_mol_total.detach()) / num_atoms_per_mol
             F_disp_pred = F_pred - F0.detach()
@@ -272,32 +321,147 @@ def main(argv=None):
             if training:
                 optimizer.zero_grad()
                 loss.backward()
-                if args.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(opt_params, args.grad_clip)
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    opt_params, args.grad_clip if args.grad_clip > 0 else float("inf")
+                )
                 optimizer.step()
+                run["grad_norm"] += float(grad_norm)
             run["loss"] += float(loss.detach())
+            run["energy_loss"] += float(e_loss.detach())
+            run["force_loss"] += float(f_loss.detach())
+            energy_ref_total = target_energy / num_atoms_per_mol
+            energy_pred_total = E_total / num_atoms_per_mol
+            energy_backbone = E0_mol_total.detach() / num_atoms_per_mol
+            run["total_energy_sq"] += float(((energy_pred_total - energy_ref_total) ** 2).sum().detach())
+            run["backbone_energy_sq"] += float(((energy_backbone - energy_ref_total) ** 2).sum().detach())
+            run["total_force_sq"] += float(((F_pred - force_ref) ** 2).sum().detach())
+            run["backbone_force_sq"] += float(((F0 - force_ref) ** 2).sum().detach())
+            run["lr_energy_sq"] += float((E_disp_pred ** 2).sum().detach())
+            run["lr_force_sq"] += float(((F_pred - F0.detach()) ** 2).sum().detach())
+            run["energy_n"] += int(target_energy.numel())
+            run["force_n"] += int(force_ref.numel())
             run["n"] += 1
             if i % args.log_interval == 0:
                 print(f"  step {i}: loss={float(loss.detach()):.6f} "
                       f"E_res={float(e_loss.detach()):.6f} F_res={float(f_loss.detach()):.6f}",
                       flush=True)
-        return run["loss"] / max(run["n"], 1)
+        n = max(run["n"], 1)
+        return {
+            "loss": run["loss"] / n,
+            "energy_loss": run["energy_loss"] / n,
+            "force_loss": run["force_loss"] / n,
+            "total_energy_rmse": math.sqrt(run["total_energy_sq"] / max(run["energy_n"], 1)),
+            "backbone_energy_rmse": math.sqrt(run["backbone_energy_sq"] / max(run["energy_n"], 1)),
+            "total_force_rmse": math.sqrt(run["total_force_sq"] / max(run["force_n"], 1)),
+            "backbone_force_rmse": math.sqrt(run["backbone_force_sq"] / max(run["force_n"], 1)),
+            "long_range_energy_rms": math.sqrt(run["lr_energy_sq"] / max(run["energy_n"], 1)),
+            "long_range_force_rms": math.sqrt(run["lr_force_sq"] / max(run["force_n"], 1)),
+            "gradient_norm": run["grad_norm"] / n if training else 0.0,
+        }
 
-    for ep in range(args.epochs):
-        tr = run_epoch(train_loader, training=True)
-        va = run_epoch(val_loader, training=False)
-        print(f"[epoch {ep}] train_res_loss={tr:.4f} val_res_loss={va:.4f}", flush=True)
+    metrics_path = Path(args.metrics_csv or Path(args.checkpoint).with_name("loss.csv"))
+    diagnostics_dir = Path(args.diagnostics_dir or Path(args.checkpoint).with_name("diagnostics"))
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    diagnostics_dir.mkdir(parents=True, exist_ok=True)
 
-    os.makedirs(os.path.dirname(os.path.abspath(args.checkpoint)), exist_ok=True)
-    ck2 = dict(ck)
-    ck2["e3trans_state_dict"] = model.state_dict()
-    ck2["epoch"] = args.epochs
-    ck2["max_radius"] = max_radius
-    ck2["dispersion_cutoff"] = float(args.dispersion_cutoff)
-    ck2["dispersion_switch_start"] = float(args.dispersion_switch_start)
-    ck2["training_hyperparameters"] = dict(th, **{"residual_label_training": True})
-    torch.save(ck2, args.checkpoint)
-    print(f"saved -> {args.checkpoint}")
+    def save_checkpoint(path, epoch, *, kind, val_loss):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ck2 = dict(ck)
+        ck2["e3trans_state_dict"] = model.state_dict()
+        ck2["optimizer_state_dict"] = optimizer.state_dict()
+        ck2["scheduler_state_dict"] = scheduler.state_dict()
+        ck2["epoch"] = int(epoch)
+        ck2["max_radius"] = max_radius
+        ck2["dispersion_cutoff"] = float(args.dispersion_cutoff)
+        ck2["dispersion_switch_start"] = float(args.dispersion_switch_start)
+        ck2["training_hyperparameters"] = dict(th, **{
+            "residual_label_training": True,
+            "residual_mode": args.mode,
+            "backbone_checkpoint": os.path.abspath(args.backbone_checkpoint),
+            "checkpoint_kind": kind,
+            "validation_residual_loss": float(val_loss),
+            "explicit_dispersion_edges_required": True,
+        })
+        torch.save(ck2, path)
+        print(f"saved {kind} -> {path}", flush=True)
+
+    def collect_diagnostics(epoch):
+        from mace_ictc.cli.train_mbd_monitor import _collect_l2_diagnostics
+        batch = next(iter(val_loader))
+        disp_src, disp_dst, disp_shifts = require_explicit_dispersion_edges(batch)
+        payload = {
+            "pos": batch[0].to(device), "A": batch[1].to(device),
+            "batch_idx": batch[2].to(device), "edge_src": batch[5].to(device),
+            "edge_dst": batch[6].to(device), "edge_shifts": batch[7].to(device),
+            "cell": batch[8].to(device),
+            "dispersion_edges": (disp_src.to(device), disp_dst.to(device), disp_shifts.to(device)),
+        }
+        diag = _collect_l2_diagnostics(model, payload)
+        compact = {k: v for k, v in diag.items() if k not in {"l2_norm_per_atom", "l2_channel_norm"}}
+        compact.update({
+            "epoch": int(epoch), "mode": args.mode,
+            "explicit_dispersion_edges": True,
+            "trainable_parameters": [n for n, p in model.named_parameters() if p.requires_grad],
+        })
+        (diagnostics_dir / f"epoch_{epoch:04d}.json").write_text(json.dumps(compact, indent=2) + "\n")
+        return compact
+
+    best = math.inf
+    fieldnames = ["epoch"] + [f"train_{k}" for k in (
+        "loss", "energy_loss", "force_loss", "total_energy_rmse", "backbone_energy_rmse",
+        "total_force_rmse", "backbone_force_rmse", "long_range_energy_rms",
+        "long_range_force_rms", "gradient_norm"
+    )] + [f"val_{k}" for k in (
+        "loss", "energy_loss", "force_loss", "total_energy_rmse", "backbone_energy_rmse",
+        "total_force_rmse", "backbone_force_rmse", "long_range_energy_rms", "long_range_force_rms"
+    )]
+    last_epoch = -1
+    preflight = run_epoch(val_loader, training=False)
+    print(f"[preflight] backbone_Frmse={preflight['backbone_force_rmse']:.6f} "
+          f"backbone_Ermse={preflight['backbone_energy_rmse']:.6f}", flush=True)
+    if args.expected_backbone_force_rmse is not None:
+        delta = abs(preflight["backbone_force_rmse"] - args.expected_backbone_force_rmse)
+        if delta > args.backbone_rmse_tolerance:
+            raise RuntimeError(
+                "frozen-backbone parity check failed before optimization: "
+                f"observed={preflight['backbone_force_rmse']:.6f}, "
+                f"expected={args.expected_backbone_force_rmse:.6f}, "
+                f"tolerance={args.backbone_rmse_tolerance:.6f}"
+            )
+    if args.preflight_only:
+        print("[preflight] PASS; exiting before optimization", flush=True)
+        return
+    with metrics_path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        for ep in range(args.epochs):
+            tr = run_epoch(train_loader, training=True)
+            va = run_epoch(val_loader, training=False)
+            last_epoch = ep
+            if not all(math.isfinite(v) for v in (*tr.values(), *va.values())):
+                raise FloatingPointError(f"non-finite residual metric at epoch {ep}: train={tr} val={va}")
+            scheduler.step(va["loss"])
+            row = {"epoch": ep, **{f"train_{k}": v for k, v in tr.items()},
+                   **{f"val_{k}": v for k, v in va.items() if f"val_{k}" in fieldnames}}
+            writer.writerow(row)
+            stream.flush()
+            diag = collect_diagnostics(ep)
+            print(f"[epoch {ep}] train_res_loss={tr['loss']:.6f} val_res_loss={va['loss']:.6f} "
+                  f"total_Frmse={va['total_force_rmse']:.6f} lr_Frms={va['long_range_force_rms']:.6f}",
+                  flush=True)
+            if va["loss"] < best:
+                best = va["loss"]
+                save_checkpoint(args.checkpoint, ep, kind="best_validation", val_loss=best)
+            mbd_diag = diag.get("mbd", {})
+            if int(mbd_diag.get("pd_guard_triggered", 0)) > 0:
+                raise RuntimeError(
+                    f"raw-PD gate failed at epoch {ep}: pd_guard_triggered="
+                    f"{mbd_diag['pd_guard_triggered']}; retaining negative result"
+                )
+
+    final_path = args.final_checkpoint or str(Path(args.checkpoint).with_name("model_final.pth"))
+    save_checkpoint(final_path, last_epoch, kind="final", val_loss=va["loss"])
 
 
 if __name__ == "__main__":

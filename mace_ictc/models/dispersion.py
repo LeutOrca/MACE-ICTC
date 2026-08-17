@@ -1731,15 +1731,21 @@ class ManyBodyDispersionSLQ(nn.Module):
                 if local is not None:
                     li = local[ed].clamp_min(0)
                     lj = local[es].clamp_min(0)
+                    edge_weight = (
+                        same_graph & _canonical_undirected_edge_mask(edge_src, edge_dst, edge_vec)
+                    ).to(dtype=node_feats.dtype)
                 else:
                     li = ed
                     lj = es
+                    edge_weight = _canonical_undirected_edge_mask(
+                        edge_src, edge_dst, edge_vec
+                    ).to(dtype=node_feats.dtype)
                 r = ev.norm(dim=-1).clamp_min(1.0e-6)
                 rhat = ev / r.unsqueeze(-1)
                 tensor = (3.0 * rhat.unsqueeze(-1) * rhat.unsqueeze(-2) - eye3) / r.pow(3).view(-1, 1, 1)
                 radius = alpha[es].pow(1.0 / 3.0) + alpha[ed].pow(1.0 / 3.0) + 1.0e-6
                 damp = 1.0 - torch.exp(-((r / (beta * radius)).clamp_min(0.0)).pow(6))
-                scal = coupling_scale * damp
+                scal = coupling_scale * damp * edge_weight
                 blocks = scal.view(-1, 1, 1) * torch.matmul(torch.matmul(W_factor[ed], tensor), W_factor[es])
                 omega_local = omega[idx]
 

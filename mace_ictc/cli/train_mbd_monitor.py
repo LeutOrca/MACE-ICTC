@@ -119,7 +119,7 @@ def _collect_l2_diagnostics(model: PureCartesianICTDFix, batch_args: dict) -> di
             diag["l2_channel_norm"] = disp_l2.norm(dim=-1).cpu().numpy().tolist()
 
         # Now run MBD diagnostics if the model has dispersion
-        if model.dispersion is not None and hasattr(model.dispersion.term, "run_diagnostics"):
+        if model.dispersion is not None:
             last_state = h
             if last_state.shape[-1] == model.channels:
                 disp_feat = last_state
@@ -127,12 +127,36 @@ def _collect_l2_diagnostics(model: PureCartesianICTDFix, batch_args: dict) -> di
                 disp_feat = _split_irreps(last_state, model.channels, model.lmax)[0].reshape(
                     last_state.shape[0], model.channels
                 )
+            term = model.dispersion.term
+            for label, head, floor in (
+                ("c6", getattr(term, "c6_head", None), 0.0),
+                ("r0", getattr(term, "r0_head", None), float(getattr(term, "r0_floor", 0.0))),
+                ("alpha", getattr(term, "alpha_head", None), float(getattr(term, "alpha_floor", 0.0))),
+                ("omega", getattr(term, "omega_head", None), float(getattr(term, "omega_floor", 0.0))),
+            ):
+                if head is not None:
+                    values = torch.nn.functional.softplus(head(disp_feat)).squeeze(-1) + floor
+                    diag[f"{label}_min"] = float(values.min().cpu())
+                    diag[f"{label}_median"] = float(values.median().cpu())
+                    diag[f"{label}_max"] = float(values.max().cpu())
+                    diag[f"{label}_floor"] = floor
+            if hasattr(term, "coupling_scale"):
+                diag["coupling_scale"] = float(term.coupling_scale.detach().cpu())
+            if not hasattr(term, "run_diagnostics"):
+                return diag
+            diag_src, diag_dst, diag_vec = edge_src, edge_dst, edge_vec
+            if dispersion_edges is not None:
+                diag_src, diag_dst, diag_shifts = dispersion_edges
+                diag_cells = cell[batch_idx[diag_src.long()]]
+                diag_vec = pos[diag_dst] - pos[diag_src] + torch.einsum(
+                    "ni,nij->nj", diag_shifts.to(dtype=dtype), diag_cells.to(dtype=dtype)
+                )
             disp_diag = model.dispersion.term.run_diagnostics(
                 node_feats=disp_feat,
                 batch=batch_idx,
-                edge_src=edge_src,
-                edge_dst=edge_dst,
-                edge_vec=edge_vec,
+                edge_src=diag_src,
+                edge_dst=diag_dst,
+                edge_vec=diag_vec,
                 l2_feats=disp_l2 if last_preproduct_state is not None and model.lmax >= 2 else None,
                 cell=cell,
             )
@@ -174,6 +198,13 @@ class MBDMonitor:
             "edge_src": edge_src, "edge_dst": edge_dst,
             "edge_shifts": edge_shifts, "cell": cell,
         }
+        extras = batch[10] if len(batch) > 10 else {}
+        if all(k in extras for k in ("dispersion_edge_src", "dispersion_edge_dst", "dispersion_edge_shifts")):
+            batch_args["dispersion_edges"] = (
+                extras["dispersion_edge_src"].to(device),
+                extras["dispersion_edge_dst"].to(device),
+                extras["dispersion_edge_shifts"].to(device),
+            )
         diag.update(_collect_l2_diagnostics(model, batch_args))
 
         self.all_epochs.append(diag)
@@ -394,6 +425,10 @@ def build_model_from_args(args, device, dtype, ann, scale, shift, atomic_numbers
         angular_basis=args.angular_basis,
         ictd_fix_readout_hidden_channels=args.readout_hidden_channels,
         radial_sqrt_num_basis=args.radial_sqrt_num_basis,
+        energy_output_scale=float(scale),
+        energy_output_scale_enabled=(args.scaling != "no_scaling"),
+        energy_output_shift=float(shift),
+        energy_output_shift_enabled=(args.scaling != "no_scaling"),
         long_range_dispersion_mode=args.long_range_dispersion_mode,
         dispersion_cutoff=args.dispersion_cutoff,
         dispersion_switch_start=args.dispersion_switch_start,

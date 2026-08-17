@@ -124,9 +124,25 @@ def forward_energy_force(model, batch, keys, values, device):
     edge_shifts = edge_shifts.to(device=device, dtype=torch.float64)
     cell = cell.to(device=device, dtype=torch.float64)
     n_graphs = int(cell.shape[0])
+    extras = batch[10] if len(batch) > 10 else {}
+    dispersion_kwargs = {}
+    required = ("dispersion_edge_src", "dispersion_edge_dst", "dispersion_edge_shifts")
+    if all(key in extras for key in required):
+        dispersion_kwargs = {
+            key: extras[key].to(device=device)
+            for key in required
+        }
+    elif getattr(model, "dispersion", None) is not None:
+        raise RuntimeError(
+            "held-out H5 evaluation requires explicit dispersion_edge_*; "
+            "dynamic or short-edge fallback is forbidden"
+        )
 
     pos_leaf = pos.detach().requires_grad_(True)
-    out = model(pos_leaf, A, batch_idx, edge_src, edge_dst, edge_shifts, cell)
+    out = model(
+        pos_leaf, A, batch_idx, edge_src, edge_dst, edge_shifts, cell,
+        **dispersion_kwargs,
+    )
     e_atom = out[0] if isinstance(out, tuple) else out
     e_conv = graph_sum(e_atom, batch_idx, n_graphs)
     e0_atom = map_tensor_values(A, keys, values).to(device=device, dtype=torch.float64)
@@ -361,7 +377,7 @@ def main():
     summaries = []
     sweep_rows = []
     for name, checkpoint in args.checkpoint:
-        calculator = load_calculator(name, checkpoint, device)
+        calculator = load_calculator(name, checkpoint, device, data_dir=args.data_dir)
         summaries.append(evaluate_test_components(
             name, calculator, args.data_dir, args.output_dir, args.batch_size
         ))
