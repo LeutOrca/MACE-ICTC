@@ -851,6 +851,14 @@ def validate_h5_integrity(prefix, h5_path, data_dir='.'):
             if raw_count != h5_count:
                 print(f"⚠️ Count mismatch! Raw: {raw_count}, H5: {h5_count}")
                 return False
+
+            # Canonical graph metadata is mandatory in newly generated files.
+            # Historical files remain readable (H5Dataset defaults to zero), but
+            # preprocessing must not silently treat them as current and skip the
+            # schema upgrade.
+            if raw_count and "total_charge" not in f["sample_0"]:
+                print("⚠️ Canonical total_charge is missing; rebuilding H5.")
+                return False
             
             # Check B: Sample value comparison (head, middle, tail)
             indices_to_check = [0, raw_count // 2, raw_count - 1]
@@ -907,6 +915,7 @@ def save_to_h5_parallel(prefix, max_radius, num_workers, data_dir='.'):
     energy_file = os.path.join(data_dir, f'raw_energy_{prefix}.h5')
     cell_file = os.path.join(data_dir, f'cell_{prefix}.h5')
     stress_file = os.path.join(data_dir, f'stress_{prefix}.h5')
+    total_charge_file = os.path.join(data_dir, f'total_charge_{prefix}.h5')
     
     if not os.path.exists(read_file):
         raise FileNotFoundError(
@@ -925,6 +934,14 @@ def save_to_h5_parallel(prefix, max_radius, num_workers, data_dir='.'):
         stress_all = None
     
     targets = df_energy.values.flatten().astype(np.float64)
+    if os.path.exists(total_charge_file):
+        total_charges = pd.read_hdf(total_charge_file).values.reshape(-1).astype(np.float64)
+        if len(total_charges) != len(targets):
+            raise ValueError(
+                f"total_charge length {len(total_charges)} does not match energy length {len(targets)}"
+            )
+    else:
+        total_charges = np.zeros(len(targets), dtype=np.float64)
 
     # Support both legacy cell files (9 columns) and new format (9 cell + 3 pbc flags)
     cols = list(df_cell.columns)
@@ -1009,6 +1026,7 @@ def save_to_h5_parallel(prefix, max_radius, num_workers, data_dir='.'):
                 g.create_dataset('pos', data=pos)
                 g.create_dataset('A', data=atom_types)
                 g.create_dataset('y', data=targets[idx])
+                g.create_dataset('total_charge', data=total_charges[idx])
                 g.create_dataset('force', data=forces)
 
                 # Write ASE computation results

@@ -177,7 +177,8 @@ class CustomDataset(Dataset):
         max_radius=5.0,
         num_workers=10,
         # Optional per-structure Cartesian labels / global tensors
-        charge_file_path: str | None = None,            # scalar
+        total_charge_file_path: str | None = None,      # scalar, canonical graph total charge
+        charge_file_path: str | None = None,            # explicit legacy alias -> total_charge
         dipole_file_path: str | None = None,            # vector3
         polarizability_file_path: str | None = None,    # mat33
         quadrupole_file_path: str | None = None,        # mat33 (typically traceless, but stored Cartesian)
@@ -203,7 +204,13 @@ class CustomDataset(Dataset):
         cell_df = pd.read_hdf(cell_file_path)
 
         # Optional: load extra per-structure tensors
-        charges_all = _load_struct_property_file(charge_file_path, kind="scalar") if charge_file_path else None
+        if total_charge_file_path and charge_file_path:
+            raise ValueError("provide only total_charge_file_path or explicit legacy charge_file_path")
+        resolved_total_charge_path = total_charge_file_path or charge_file_path
+        total_charges_all = (
+            _load_struct_property_file(resolved_total_charge_path, kind="scalar")
+            if resolved_total_charge_path else None
+        )
         dipoles_all = _load_struct_property_file(dipole_file_path, kind="vector3") if dipole_file_path else None
         polars_all = _load_struct_property_file(polarizability_file_path, kind="mat33") if polarizability_file_path else None
         quads_all = _load_struct_property_file(quadrupole_file_path, kind="mat33") if quadrupole_file_path else None
@@ -248,8 +255,13 @@ class CustomDataset(Dataset):
             pbc_i = pbcs[i] if pbcs is not None and i < len(pbcs) else None
             stress_i = stresses_all[i] if stresses_all is not None and i < len(stresses_all) else np.zeros((3, 3), dtype=np.float64)
             extras = {}
-            if charges_all is not None:
-                extras["charge"] = charges_all[i]
+            # total_charge is always present in the canonical sample contract.  Missing
+            # legacy data is neutral; a dataset named ``charge`` is deliberately not
+            # guessed here because it may be an observable rather than the graph charge.
+            extras["total_charge"] = (
+                total_charges_all[i] if total_charges_all is not None
+                else torch.tensor(0.0, dtype=torch.float64)
+            )
             if dipoles_all is not None:
                 extras["dipole"] = dipoles_all[i]
             if polars_all is not None:
@@ -422,7 +434,7 @@ class H5Dataset(Dataset):
             for name, path in extra_label_paths.items():
                 key = str(name)
                 p = str(path)
-                if key in ("charge",):
+                if key in ("charge", "total_charge"):
                     self._extra_labels[key] = _load_struct_property_file(p, kind="scalar")
                 elif key in ("fidelity_id",):
                     self._extra_labels[key] = _load_struct_property_file(p, kind="int_scalar")
@@ -432,7 +444,7 @@ class H5Dataset(Dataset):
                     self._extra_labels[key] = _load_struct_property_file(p, kind="mat33")
                 else:
                     raise ValueError(
-                        f"Unknown extra label name {key!r}; supported: charge, fidelity_id, dipole, magnetic_moment, "
+                        f"Unknown extra label name {key!r}; supported: total_charge, charge, fidelity_id, dipole, magnetic_moment, "
                         "polarizability, quadrupole, external_field, magnetic_field"
                     )
             # Basic length validation (best-effort)
@@ -506,6 +518,12 @@ class H5Dataset(Dataset):
             'edge_shifts': torch.from_numpy(g['edge_shifts'][:]).double(),
             'cell': torch.from_numpy(g['cell'][:]).double(),
             'stress': stress,
+            # Canonical graph-level scalar.  Do not implicitly map legacy ``charge``;
+            # conversion tools must opt into that potentially ambiguous mapping.
+            'total_charge': torch.as_tensor(
+                np.asarray(g['total_charge'][()]) if 'total_charge' in g else 0.0,
+                dtype=torch.float64,
+            ),
         }
         for canonical, aliases, dtype in (
             ("dispersion_edge_src", ("dispersion_edge_src", "disp_edge_src"), torch.long),

@@ -1429,6 +1429,13 @@ class LAMMPS_MLIAP_MFF(MLIAPUnified):
                     arch_meta.get("energy_output_shift_enabled", False),
                 )
             )
+            total_charge_conditioning = bool(
+                ("total_charge_embedding.weight" in selected_state_dict)
+                or ckpt.get(
+                    "total_charge_conditioning",
+                    arch_meta.get("total_charge_conditioning", False),
+                )
+            )
             angular_basis = str(
                 ckpt.get("angular_basis")
                 or arch_meta.get("angular_basis", "ictd")
@@ -1584,6 +1591,7 @@ class LAMMPS_MLIAP_MFF(MLIAPUnified):
                 energy_output_scale=_scalar_meta("energy_output_scale", 1.0),
                 energy_output_shift_enabled=energy_output_shift_enabled,
                 energy_output_shift=_scalar_meta("energy_output_shift", 0.0),
+                total_charge_conditioning=total_charge_conditioning,
                 device=torch.device(device),
                 long_range_mode=long_range_mode,
                 long_range_hidden_dim=long_range_hidden_dim,

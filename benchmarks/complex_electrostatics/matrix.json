@@ -1,0 +1,45 @@
+{
+  "schema": "mace-ictc-complex-electrostatics-v1",
+  "explicit_dispersion": false,
+  "epochs": {"pilot": 50, "production": 200},
+  "seeds": {"pilot": [0], "production": [0, 1, 2]},
+  "models": {
+    "SR-4": {"num_interaction": 4, "channels": 64, "long_range_mode": "none", "total_charge_conditioning": true},
+    "SR-4-param": {"num_interaction": 4, "channels": 64, "long_range_mode": "none", "total_charge_conditioning": true},
+    "SR-8": {"num_interaction": 8, "channels": 64, "long_range_mode": "none", "total_charge_conditioning": true},
+    "ES-q": {"num_interaction": 4, "channels": 64, "long_range_mode": "reciprocal-spectral-v1", "max_multipole_l": 0, "total_charge_conditioning": true},
+    "ES-mp2": {"num_interaction": 4, "channels": 64, "long_range_mode": "reciprocal-spectral-v1", "max_multipole_l": 2, "total_charge_conditioning": true}
+  },
+  "parameter_count_reference": {
+    "settings": "lmax=2, correlation=3, ictd-bridge-u, float64",
+    "SR-4": 591056,
+    "SR-8": 1298640,
+    "ES-q": 595345,
+    "ES-mp2": 595538,
+    "max_ES_vs_SR4_relative_difference": 0.00758
+  },
+  "systems": [
+    {"id": "spice-ion-pairs-vacuum", "boundary": "nonperiodic", "water": false, "status": "metadata-audited"},
+    {"id": "spice-charged-organics-vacuum", "boundary": "nonperiodic", "water": false, "status": "metadata-audited"},
+    {"id": "liquid-electrolytes-carbonates", "boundary": "nonperiodic", "water": false, "status": "metadata-audited"},
+    {"id": "bamboo-bulk-electrolytes", "boundary": "periodic", "water": false, "status": "metadata-audited"},
+    {"id": "li100-lipf6-ec-interface", "boundary": "slab", "water": false, "status": "metadata-audited"},
+    {"id": "oc25-pt-water", "boundary": "slab", "water": true, "status": "blocked-pending-user-approval"}
+  ],
+  "pilot_gates": {
+    "ood_force_rmse_improvement_vs_SR4_min": 0.10,
+    "response_cosine_min": 0.80,
+    "id_force_rmse_degradation_max": 0.02,
+    "require_charge_conservation": true,
+    "require_finite": true
+  },
+  "production_gates": {
+    "ood_force_rmse_improvement_vs_SR4_param_min": 0.15,
+    "force_rmse_relative_to_SR8_tolerance": 0.02,
+    "throughput_speedup_vs_SR8_min_at_N2048": 1.5,
+    "peak_memory_reduction_vs_SR8_min": 0.25,
+    "response_cosine_min": 0.80,
+    "response_ratio_min": 0.5,
+    "response_ratio_max": 2.0
+  }
+}

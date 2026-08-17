@@ -165,6 +165,13 @@ class MyE3NNCalculator(Calculator):
                 fwd_kwargs["external_tensor"] = self.external_tensor
         if self.return_physical_tensors:
             fwd_kwargs["return_physical_tensors"] = True
+        # ASE's conventional graph-level metadata location.  Neutral structures
+        # need no annotation; charged systems set atoms.info["total_charge"].
+        fwd_kwargs["total_charge"] = torch.tensor(
+            [float(self.atoms.info.get("total_charge", 0.0))],
+            dtype=pos.dtype,
+            device=self.device,
+        )
         if self.fidelity_id is not None and int(getattr(self.model, "num_fidelity_levels", 0) or 0) > 0:
             fwd_kwargs["fidelity_ids"] = torch.tensor([int(self.fidelity_id)], dtype=torch.long, device=self.device)
 

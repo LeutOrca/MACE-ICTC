@@ -38,6 +38,7 @@ DEFAULT_MODEL_ARCHITECTURE: dict[str, Any] = {
     "save_multiple_mix_channels": None,
     "polynomial_cutoff_p": 6,
     "long_range_mode": "none",
+    "total_charge_conditioning": False,
     "long_range_hidden_dim": 64,
     "long_range_boundary": "nonperiodic",
     "long_range_neutralize": True,

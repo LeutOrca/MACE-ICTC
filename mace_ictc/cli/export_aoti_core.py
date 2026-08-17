@@ -136,7 +136,7 @@ def _long_range_deploy_metadata(
     }
 
 
-def make_fixed_graph(*, num_nodes, avg_degree, dtype, device, seed: int = 42):
+def make_fixed_graph(*, num_nodes, avg_degree, dtype, device, seed: int = 42, total_charge: float = 0.0):
     """Deterministic single-molecule example graph (no self-loops) for tracing + numerics/equivariance
     checks. Big non-periodic box (edge_shifts=0); the real LAMMPS graph is supplied at runtime, this is
     only the torch.export trace/validation sample."""
@@ -152,9 +152,10 @@ def make_fixed_graph(*, num_nodes, avg_degree, dtype, device, seed: int = 42):
     edge_shifts = torch.zeros(num_edges, 3, dtype=torch.float64)
     cell = torch.eye(3, dtype=torch.float64).unsqueeze(0) * 100.0  # big box, no PBC wrap
     batch = torch.zeros(num_nodes, dtype=torch.long)
+    graph_charge = torch.tensor([total_charge], device=device, dtype=dtype)
     return (pos.to(device=device, dtype=dtype), A.to(device=device), batch.to(device=device),
             edge_src.to(device=device), edge_dst.to(device=device),
-            edge_shifts.to(device=device, dtype=dtype), cell.to(device=device, dtype=dtype))
+            edge_shifts.to(device=device, dtype=dtype), cell.to(device=device, dtype=dtype), graph_charge)
 
 
 class _E0Wrap(torch.nn.Module):
@@ -176,6 +177,7 @@ class _E0Wrap(torch.nn.Module):
         edge_dst,
         edge_shifts,
         cell,
+        total_charge,
         *,
         dispersion_edge_src=None,
         dispersion_edge_dst=None,
@@ -191,6 +193,7 @@ class _E0Wrap(torch.nn.Module):
                 edge_dst,
                 edge_shifts,
                 cell,
+                total_charge=total_charge,
                 dispersion_edge_src=dispersion_edge_src,
                 dispersion_edge_dst=dispersion_edge_dst,
                 dispersion_edge_shifts=dispersion_edge_shifts,
@@ -207,6 +210,7 @@ class _E0Wrap(torch.nn.Module):
             edge_dst,
             edge_shifts,
             cell,
+            total_charge=total_charge,
             dispersion_edge_src=dispersion_edge_src,
             dispersion_edge_dst=dispersion_edge_dst,
             dispersion_edge_shifts=dispersion_edge_shifts,
@@ -246,6 +250,7 @@ def force_compute_fn_factory(
             edge_dst,
             edge_shifts,
             cell,
+            total_charge,
             dispersion_edge_src,
             dispersion_edge_dst,
             dispersion_edge_shifts,
@@ -259,6 +264,7 @@ def force_compute_fn_factory(
                 edge_dst,
                 edge_shifts,
                 cell,
+                total_charge=total_charge,
                 dispersion_edge_src=dispersion_edge_src,
                 dispersion_edge_dst=dispersion_edge_dst,
                 dispersion_edge_shifts=dispersion_edge_shifts,
@@ -268,9 +274,13 @@ def force_compute_fn_factory(
 
         return compute_fn
 
-    def compute_fn(pos, A, batch, edge_src, edge_dst, edge_shifts, cell):
+    def compute_fn(pos, A, batch, edge_src, edge_dst, edge_shifts, cell, total_charge):
         p = pos.detach().requires_grad_(True)
-        out = model(p, A, batch, edge_src, edge_dst, edge_shifts, cell, return_reciprocal_source=emit_reciprocal_source)
+        out = model(
+            p, A, batch, edge_src, edge_dst, edge_shifts, cell,
+            total_charge=total_charge,
+            return_reciprocal_source=emit_reciprocal_source,
+        )
         return _finish(p, out)
     return compute_fn
 
@@ -634,6 +644,8 @@ def main() -> int:
     p.add_argument("--mbd-anisotropic", dest="mbd_anisotropic_arg", action="store_true",
                    help="synthetic combined export: anisotropic (l=2 tensor) polarizability -> [N,8] MBD source.")
     p.add_argument("--out", default="/tmp/fscetp_aoti.pt2")
+    p.add_argument("--total-charge", type=float, default=0.0,
+                   help="fixed graph total charge passed to the exported core at runtime (default: 0)")
     p.add_argument("--fallback", default=None,
                    help="path to an N-flexible TorchScript core (.pt) the LAMMPS engine should fall back to "
                         "when ntotal exceeds this .pt2's baked N (a ghost-count spike). Written into <out>.meta.")
@@ -819,7 +831,10 @@ def main() -> int:
         A_new = sp[torch.randint(0, len(species_z), (n,), generator=gA)].to(device)
         return (g[0], A_new) + tuple(g[2:])
 
-    graph = _apply_species(make_fixed_graph(num_nodes=args.atoms, avg_degree=args.degree, dtype=dtype, device=device))
+    graph = _apply_species(make_fixed_graph(
+        num_nodes=args.atoms, avg_degree=args.degree, dtype=dtype, device=device,
+        total_charge=args.total_charge,
+    ))
 
     def _with_dispersion_edges(g):
         from mace_ictc.models.dispersion import dispersion_neighbor_list, dispersion_mode_uses_canonical_edges
@@ -948,7 +963,7 @@ def main() -> int:
     if args.dynamic:
         from torch.export import Dim
         # inputs order: (pos[N,3], A[N], batch[N], edge_src[E], edge_dst[E], edge_shifts[E,3],
-        #                cell[M,3,3][, dispersion_edge_src[D], dispersion_edge_dst[D],
+        #                cell[M,3,3], total_charge[M][, dispersion_edge_src[D], dispersion_edge_dst[D],
         #                dispersion_edge_shifts[D,3]])
         Edim = Dim("n_edges", min=2)
         Ddim = Dim("n_dispersion_edges", min=1)
@@ -957,14 +972,14 @@ def main() -> int:
             # atom count -- N is a symbol -- so make N a Dim too. ONE .pt2 for ANY atom count AND any edge
             # count (no padding, no N_max, no fallback). num_mol (cell dim 0) stays 1 (LAMMPS is 1 graph).
             Ndim = Dim("n_atoms", min=2)
-            dyn = ({0: Ndim}, {0: Ndim}, {0: Ndim}, {0: Edim}, {0: Edim}, {0: Edim}, None)
+            dyn = ({0: Ndim}, {0: Ndim}, {0: Ndim}, {0: Edim}, {0: Edim}, {0: Edim}, None, None)
             if use_explicit_dispersion_edges:
                 dyn = dyn + ({0: Ddim}, {0: Ddim}, {0: Ddim})
         else:
             # E-only dynamic (legacy padding path): make_fx BAKES N (the view(*x.shape[:-1], C, 2l+1) in the
             # ICTC layers via e3nn's scripted o3.Linear), so N stays static (one .pt2 per system size, padded
             # in LAMMPS). The EDGE count E stays symbolic (scatter/index_select) -- right for fixed-N NVE/NVT.
-            dyn = (None, None, None, {0: Edim}, {0: Edim}, {0: Edim}, None)
+            dyn = (None, None, None, {0: Edim}, {0: Edim}, {0: Edim}, None, None)
             if use_explicit_dispersion_edges:
                 dyn = dyn + ({0: Ddim}, {0: Ddim}, {0: Ddim})
     prefer_export_strict = not _model_uses_cueq_product(model)
@@ -1000,6 +1015,8 @@ def main() -> int:
             # A fallback can still be useful for unsupported AOTI/runtime combinations.
             mf.write("dynamic 1\n")
             mf.write("nmax 0\n")
+            mf.write("total_charge_arg 1\n")
+            mf.write(f"total_charge {args.total_charge:.17g}\n")
             if use_explicit_dispersion_edges:
                 mf.write("dispersion_edges 1\n")
             if _model_uses_cueq_product(model):
@@ -1009,6 +1026,8 @@ def main() -> int:
         else:
             mf.write(f"nmax {args.atoms}\n")
             mf.write(f"pad_z {pad_z}\n")
+            mf.write("total_charge_arg 1\n")
+            mf.write(f"total_charge {args.total_charge:.17g}\n")
             if use_explicit_dispersion_edges:
                 mf.write("dispersion_edges 1\n")
             if _model_uses_cueq_product(model):
@@ -1072,7 +1091,10 @@ def main() -> int:
 
     # ---- dynamic-E proof: call the SAME .pt2 at a different EDGE count (same N) ----
     if args.dynamic and args.vary_degree > 0 and args.vary_degree != args.degree:
-        g2 = _apply_species(make_fixed_graph(num_nodes=args.atoms, avg_degree=args.vary_degree, dtype=dtype, device=device))
+        g2 = _apply_species(make_fixed_graph(
+            num_nodes=args.atoms, avg_degree=args.vary_degree, dtype=dtype, device=device,
+            total_charge=args.total_charge,
+        ))
         inp2 = _with_dispersion_edges(g2) if use_explicit_dispersion_edges else (g2[0],) + tuple(g2[1:])
         e2e, f2e = _ef(eager_fn(*inp2)); e2e = e2e.detach(); f2e = f2e.detach()
         try:
@@ -1090,7 +1112,10 @@ def main() -> int:
 
     # ---- dynamic-N proof: call the SAME .pt2 at a DIFFERENT ATOM COUNT N (the whole point) ----
     if args.n_dynamic and args.vary_atoms > 0 and args.vary_atoms != args.atoms:
-        gN = _apply_species(make_fixed_graph(num_nodes=args.vary_atoms, avg_degree=args.degree, dtype=dtype, device=device))
+        gN = _apply_species(make_fixed_graph(
+            num_nodes=args.vary_atoms, avg_degree=args.degree, dtype=dtype, device=device,
+            total_charge=args.total_charge,
+        ))
         inpN = _with_dispersion_edges(gN) if use_explicit_dispersion_edges else (gN[0],) + tuple(gN[1:])
         eNe, fNe = _ef(eager_fn(*inpN)); eNe = eNe.detach(); fNe = fNe.detach()
         try:

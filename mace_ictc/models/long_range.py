@@ -40,6 +40,230 @@ class LatentSourceHead(nn.Module):
         return self.net(invariant_features)
 
 
+def enforce_total_charge(
+    monopole: torch.Tensor,
+    batch: torch.Tensor,
+    total_charge: torch.Tensor | None,
+    *,
+    num_graphs: int,
+) -> torch.Tensor:
+    """Project the physical monopole channel onto the requested graph charge.
+
+    For each graph this is exactly ``q' = q - mean(q) + Q/N``.  When multiple
+    scalar source channels are present only channel zero is physical; auxiliary
+    latent channels are left untouched.  A missing total charge means neutral,
+    which preserves the behaviour of historical datasets.
+    """
+    if monopole.ndim == 1:
+        monopole = monopole.unsqueeze(-1)
+    if monopole.ndim != 2 or monopole.size(1) < 1:
+        raise ValueError(f"monopole must have shape (N, C>=1), got {tuple(monopole.shape)}")
+    graph_ids = torch.arange(num_graphs, device=batch.device, dtype=batch.dtype)
+    graph_mask = (batch.unsqueeze(1) == graph_ids.unsqueeze(0)).to(dtype=monopole.dtype)
+    counts = graph_mask.sum(dim=0).clamp_min(1.0)
+    q = monopole[:, :1]
+    q_mean = (graph_mask.transpose(0, 1) @ q).squeeze(-1) / counts
+    if total_charge is None:
+        target = q_mean.new_zeros(num_graphs)
+    else:
+        target = total_charge.to(device=q.device, dtype=q.dtype).reshape(-1)
+        if target.numel() == 1 and num_graphs != 1:
+            target = target.expand(num_graphs)
+        if target.numel() != num_graphs:
+            raise ValueError(
+                f"total_charge must contain one scalar per graph ({num_graphs}), got {target.numel()}"
+            )
+    q_projected = q - q_mean.index_select(0, batch).unsqueeze(-1)
+    q_projected = q_projected + (target / counts).index_select(0, batch).unsqueeze(-1)
+    return torch.cat((q_projected, monopole[:, 1:]), dim=-1)
+
+
+def _smooth_long_range_switch(distance: torch.Tensor, cutoff_radius: float) -> torch.Tensor:
+    """C2 switch from zero at 0.8*r_cut to one at r_cut."""
+    end = max(float(cutoff_radius), 1.0e-8)
+    start = 0.8 * end
+    x = ((distance - start) / max(end - start, 1.0e-8)).clamp(0.0, 1.0)
+    return x.pow(3) * (10.0 - 15.0 * x + 6.0 * x.square())
+
+
+def _switched_inverse_distance_derivatives(
+    distance: torch.Tensor, cutoff_radius: float, order: int = 4
+) -> list[torch.Tensor]:
+    """Return radial derivatives of ``switch(r) / r`` through ``order``.
+
+    Explicit polynomial derivatives keep the direct multipole path differentiable
+    with respect to positions without nesting ``autograd.grad`` inside a model
+    forward.  The switch is constant outside its transition interval.
+    """
+    end = max(float(cutoff_radius), 1.0e-8)
+    start = 0.8 * end
+    width = max(end - start, 1.0e-8)
+    x = ((distance - start) / width).clamp(0.0, 1.0)
+    transition = (distance > start) & (distance < end)
+    one = torch.ones_like(distance)
+    zero = torch.zeros_like(distance)
+    s0_poly = x.pow(3) * (10.0 - 15.0 * x + 6.0 * x.square())
+    s_derivatives = [torch.where(distance >= end, one, s0_poly)]
+    polys = (
+        30.0 * x.square() - 60.0 * x.pow(3) + 30.0 * x.pow(4),
+        60.0 * x - 180.0 * x.square() + 120.0 * x.pow(3),
+        60.0 - 360.0 * x + 360.0 * x.square(),
+        -360.0 + 720.0 * x,
+    )
+    for k, poly in enumerate(polys, start=1):
+        s_derivatives.append(torch.where(transition, poly / (width ** k), zero))
+
+    derivatives: list[torch.Tensor] = []
+    for n in range(order + 1):
+        value = torch.zeros_like(distance)
+        for k in range(n + 1):
+            inv_order = n - k
+            coefficient = math.comb(n, k) * ((-1.0) ** inv_order) * math.factorial(inv_order)
+            value = value + coefficient * s_derivatives[k] / distance.pow(inv_order + 1)
+        derivatives.append(value)
+    return derivatives
+
+
+class NonperiodicDirectCoulombKernel(nn.Module):
+    """Vacuum direct Coulomb sum with smooth short-range separation.
+
+    This operates on the supplied Cartesian positions directly and never embeds a
+    molecule in an artificial periodic box.  The returned per-atom partition sums
+    to ``sum_{i<j,c} q_ic q_jc / r_ij`` (in model energy units).
+    """
+
+    def __init__(self, cutoff_radius: float = 5.0, distance_floor: float = 1.0e-8):
+        super().__init__()
+        self.cutoff_radius = float(cutoff_radius)
+        self.distance_floor = float(distance_floor)
+
+    def forward(self, pos: torch.Tensor, batch: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+        disp = pos.unsqueeze(1) - pos.unsqueeze(0)
+        distance = _safe_vector_norm(disp, dim=-1, floor=self.distance_floor)
+        same_graph = batch.unsqueeze(1) == batch.unsqueeze(0)
+        eye = torch.eye(pos.size(0), dtype=torch.bool, device=pos.device)
+        kernel = _smooth_long_range_switch(distance, self.cutoff_radius) / distance
+        kernel = (kernel * (same_graph & (~eye)).to(dtype=kernel.dtype)).to(dtype=source.dtype)
+        potential = kernel @ source
+        return 0.5 * (source * potential).sum(dim=-1, keepdim=True)
+
+    def multipole_energy(
+        self,
+        pos: torch.Tensor,
+        batch: torch.Tensor,
+        monopole: torch.Tensor,
+        dipole: torch.Tensor | None = None,
+        quadrupole: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Direct pair energy for Cartesian multipoles through quadrupole order.
+
+        The convention matches the reciprocal structure factor
+        ``S(k)=q+i*k.mu-0.5*k.Q.k``. Each pair is split equally between its two
+        atoms; channels are independent and summed in the returned atom energy.
+        """
+        q = monopole.unsqueeze(-1) if monopole.ndim == 1 else monopole
+        n_atoms, channels = q.shape
+        disp = pos.unsqueeze(1) - pos.unsqueeze(0)
+        distance = _safe_vector_norm(disp, dim=-1, floor=self.distance_floor)
+        direction = disp / distance.unsqueeze(-1)
+        radial = _switched_inverse_distance_derivatives(distance, self.cutoff_radius, order=4)
+        g0, g1, g2, g3, g4 = radial
+        inv_r = distance.reciprocal()
+        a2 = g1 * inv_r
+        b2 = g2 - a2
+        d3 = g2 * inv_r - g1 * inv_r.square()
+        c3 = g3 - 3.0 * g2 * inv_r + 3.0 * g1 * inv_r.square()
+        h4 = g2 * inv_r.square() - g1 * inv_r.pow(3)
+        f4 = g3 * inv_r - 3.0 * g2 * inv_r.square() + 3.0 * g1 * inv_r.pow(3)
+        e4 = g4 - 6.0 * g3 * inv_r + 15.0 * g2 * inv_r.square() - 15.0 * g1 * inv_r.pow(3)
+
+        qi, qj = q[:, None, :], q[None, :, :]
+        pair = qi * qj * g0.unsqueeze(-1)
+
+        mu = q.new_zeros((n_atoms, channels, 3)) if dipole is None else dipole
+        mui, muj = mu[:, None, :, :], mu[None, :, :, :]
+        pair = pair + g1.unsqueeze(-1) * torch.einsum(
+            "ijcv,ijv->ijc", qi.unsqueeze(-1) * muj - qj.unsqueeze(-1) * mui, direction
+        )
+
+        Q = q.new_zeros((n_atoms, channels, 3, 3)) if quadrupole is None else quadrupole
+        Qi, Qj = Q[:, None, :, :, :], Q[None, :, :, :, :]
+        t2 = 0.5 * (qi[..., None, None] * Qj + qj[..., None, None] * Qi)
+        t2 = t2 - mui.unsqueeze(-1) * muj.unsqueeze(-2)
+        trace_t2 = torch.diagonal(t2, dim1=-2, dim2=-1).sum(dim=-1)
+        nt2n = torch.einsum("ijv,ijcvw,ijw->ijc", direction, t2, direction)
+        pair = pair + a2.unsqueeze(-1) * trace_t2 + b2.unsqueeze(-1) * nt2n
+
+        def contract_d3(mu_left: torch.Tensor, q_right: torch.Tensor) -> torch.Tensor:
+            mu_n = torch.einsum("ijcv,ijv->ijc", mu_left, direction)
+            q_n = torch.einsum("ijcvw,ijw->ijcv", q_right, direction)
+            n_q_n = torch.einsum("ijv,ijcv->ijc", direction, q_n)
+            trace_q = torch.diagonal(q_right, dim1=-2, dim2=-1).sum(dim=-1)
+            mu_q_n = torch.einsum("ijcv,ijcv->ijc", mu_left, q_n)
+            return c3.unsqueeze(-1) * mu_n * n_q_n + d3.unsqueeze(-1) * (
+                mu_n * trace_q + 2.0 * mu_q_n
+            )
+
+        pair = pair + 0.5 * (contract_d3(mui, Qj) - contract_d3(muj, Qi))
+
+        qi_n = torch.einsum("ijcvw,ijw->ijcv", Qi, direction)
+        qj_n = torch.einsum("ijcvw,ijw->ijcv", Qj, direction)
+        n_qi_n = torch.einsum("ijv,ijcv->ijc", direction, qi_n)
+        n_qj_n = torch.einsum("ijv,ijcv->ijc", direction, qj_n)
+        trace_qi = torch.diagonal(Qi, dim1=-2, dim2=-1).sum(dim=-1)
+        trace_qj = torch.diagonal(Qj, dim1=-2, dim2=-1).sum(dim=-1)
+        qi_qj = (Qi * Qj).sum(dim=(-2, -1))
+        qin_dot_qjn = (qi_n * qj_n).sum(dim=-1)
+        d4_contract = e4.unsqueeze(-1) * n_qi_n * n_qj_n
+        d4_contract = d4_contract + f4.unsqueeze(-1) * (
+            trace_qi * n_qj_n + trace_qj * n_qi_n + 4.0 * qin_dot_qjn
+        )
+        d4_contract = d4_contract + h4.unsqueeze(-1) * (
+            trace_qi * trace_qj + 2.0 * qi_qj
+        )
+        pair = pair + 0.25 * d4_contract
+
+        same_graph = batch.unsqueeze(1) == batch.unsqueeze(0)
+        eye = torch.eye(n_atoms, dtype=torch.bool, device=pos.device)
+        pair = pair * (same_graph & (~eye)).unsqueeze(-1).to(dtype=pair.dtype)
+        return 0.5 * pair.sum(dim=(1, 2), keepdim=False).unsqueeze(-1)
+
+
+class LatentNonperiodicCoulomb(nn.Module):
+    """Learned physical monopoles evaluated with vacuum direct Coulomb."""
+
+    def __init__(self, feature_dim: int, hidden_dim: int, source_channels: int, cutoff_radius: float):
+        super().__init__()
+        self.source_channels = int(source_channels)
+        self.boundary = "nonperiodic"
+        self.neutralize = True
+        self.source_kind = "physical_charge"
+        self.source_layout = "channels_last"
+        self.runtime_backend = "direct_coulomb"
+        self.exports_reciprocal_source = False
+        self.source_head = LatentSourceHead(feature_dim, hidden_dim, source_channels=source_channels)
+        self.kernel = NonperiodicDirectCoulombKernel(cutoff_radius=cutoff_radius)
+
+    def _source(self, features, batch, total_charge, num_graphs):
+        return enforce_total_charge(
+            self.source_head(features), batch, total_charge, num_graphs=num_graphs
+        )
+
+    def forward(self, invariant_features, pos, batch, cell, *, total_charge=None, **_kwargs):
+        source = self._source(invariant_features, batch, total_charge, cell.size(0))
+        return self.kernel(pos, batch, source)
+
+    def emit_source(self, invariant_features, batch=None, total_charge=None, num_graphs=None):
+        raw = self.source_head(invariant_features)
+        if batch is None:
+            return raw
+        return enforce_total_charge(raw, batch, total_charge, num_graphs=int(num_graphs))
+
+    def forward_multipole(self, pos, batch, cell, monopole, dipole=None, quadrupole=None, *, total_charge=None):
+        source = enforce_total_charge(monopole, batch, total_charge, num_graphs=cell.size(0))
+        return self.kernel.multipole_energy(pos, batch, source, dipole, quadrupole)
+
+
 def _fft_integer_frequencies(size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     # Reproduce torch.fft.fftfreq(size, d=1/size) == integer frequencies
     # [0..half-1, -half..-1] with arange/cat only.  The aten::fft_fftfreq extern
@@ -1366,14 +1590,30 @@ class LatentReciprocalLongRange(nn.Module):
     def num_k(self) -> int:
         return self.kernel.num_k
 
-    def _neutralize_source(self, source: torch.Tensor, batch: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:
-        if not self.neutralize:
+    def _neutralize_source(
+        self,
+        source: torch.Tensor,
+        batch: torch.Tensor,
+        cell: torch.Tensor,
+        total_charge: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self.neutralize and total_charge is None:
             return source
         graph_ids = torch.arange(cell.size(0), device=batch.device, dtype=batch.dtype)
         graph_mask = (batch.unsqueeze(1) == graph_ids.unsqueeze(0)).to(dtype=source.dtype)
         counts = graph_mask.sum(dim=0).clamp_min(1.0).unsqueeze(-1)
         graph_mean = torch.einsum("nb,nc->bc", graph_mask, source) / counts
-        return source - graph_mean.index_select(0, batch)
+        # Channel zero is the physical monopole and must carry Q_total.  Any
+        # additional scalar channels remain latent and are merely neutralized.
+        projected = enforce_total_charge(
+            source, batch, total_charge, num_graphs=cell.size(0)
+        )
+        if source.size(1) == 1 or not self.neutralize:
+            return projected
+        return torch.cat(
+            (projected[:, :1], source[:, 1:] - graph_mean.index_select(0, batch)[:, 1:]),
+            dim=-1,
+        )
 
     def forward(
         self,
@@ -1384,10 +1624,11 @@ class LatentReciprocalLongRange(nn.Module):
         *,
         edge_src: torch.Tensor | None = None,
         edge_dst: torch.Tensor | None = None,
+        total_charge: torch.Tensor | None = None,
         return_source: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         source = self.source_head(invariant_features)
-        source = self._neutralize_source(source, batch, cell)
+        source = self._neutralize_source(source, batch, cell, total_charge)
         atom_energy = self.kernel(pos, batch, cell, source)
         if self.energy_scale is not None:
             atom_energy = self.energy_scale * atom_energy
@@ -1395,13 +1636,29 @@ class LatentReciprocalLongRange(nn.Module):
             return atom_energy, source
         return atom_energy
 
-    def emit_source(self, invariant_features: torch.Tensor) -> torch.Tensor:
+    def emit_source(
+        self,
+        invariant_features: torch.Tensor,
+        batch: torch.Tensor | None = None,
+        total_charge: torch.Tensor | None = None,
+        num_graphs: int | None = None,
+    ) -> torch.Tensor:
         """Latent monopole (0e charge) source for the C++ reciprocal solver at deploy time: the raw
         source_head output only -- the reciprocal energy AND neutralization are deferred to the C++
         solver (which neutralizes per long_range_neutralize). Unlike ``forward(return_source=True)``
         this does NOT call the mesh kernel, so it avoids the kernel's per-graph ``torch.nonzero`` (a
         data-dependent op that make_fx/AOTI cannot trace), mirroring the multipole pack-source emit."""
-        return self.source_head(invariant_features)
+        source = self.source_head(invariant_features)
+        if batch is None:
+            return source
+        if num_graphs is None:
+            raise ValueError("num_graphs is required when projecting an emitted source")
+        return self._neutralize_source(
+            source,
+            batch,
+            source.new_zeros((int(num_graphs), 3, 3)),
+            total_charge,
+        )
 
     def forward_multipole(
         self,
@@ -1411,6 +1668,8 @@ class LatentReciprocalLongRange(nn.Module):
         monopole: torch.Tensor,
         dipole: torch.Tensor | None = None,
         quadrupole: torch.Tensor | None = None,
+        *,
+        total_charge: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Long-range energy from pre-computed equivariant Cartesian multipole sources.
 
@@ -1423,7 +1682,7 @@ class LatentReciprocalLongRange(nn.Module):
                 "multipole long-range requires reciprocal_backend='mesh_fft' "
                 "(only the mesh-FFT kernel exposes multipole_energy)"
             )
-        source = self._neutralize_source(monopole, batch, cell)
+        source = self._neutralize_source(monopole, batch, cell, total_charge)
         atom_energy = self.kernel.multipole_energy(pos, batch, cell, source, dipole, quadrupole)
         if self.energy_scale is not None:
             atom_energy = self.energy_scale * atom_energy
@@ -1501,6 +1760,13 @@ def build_long_range_module(
     if mode == "none":
         return None
     if mode == "reciprocal-spectral-v1":
+        if boundary == "nonperiodic":
+            return LatentNonperiodicCoulomb(
+                feature_dim=feature_dim,
+                hidden_dim=hidden_dim,
+                source_channels=source_channels,
+                cutoff_radius=cutoff_radius,
+            )
         return LatentReciprocalLongRange(
             feature_dim=feature_dim,
             hidden_dim=hidden_dim,

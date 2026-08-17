@@ -146,6 +146,7 @@ class ZBLRepulsionWrapper(nn.Module):
         external_tensor: Optional[torch.Tensor] = None,
         return_physical_tensors: bool = False,
         return_reciprocal_source: bool = False,
+        total_charge: Optional[torch.Tensor] = None,
         sync_after_scatter=None,
     ):
         kwargs = {
@@ -158,6 +159,8 @@ class ZBLRepulsionWrapper(nn.Module):
             kwargs["return_physical_tensors"] = True
         if return_reciprocal_source:
             kwargs["return_reciprocal_source"] = True
+        if total_charge is not None:
+            kwargs["total_charge"] = total_charge
 
         out = self.base_model(pos, A, batch, edge_src, edge_dst, edge_shifts, cell, **kwargs)
         if not self.zbl_enabled:
