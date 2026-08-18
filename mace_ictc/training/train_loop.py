@@ -1391,6 +1391,30 @@ class ForceTrainer:
                     if torch.is_tensor(value):
                         group[key] = value.to(self.device)
             self.global_step = int(ckpt.get("global_step", 0))
+            scheduler_progress = ckpt.get("scheduler_progress_state")
+            if isinstance(scheduler_progress, dict):
+                saved_kind = str(scheduler_progress.get("kind", self._scheduler_kind))
+                if saved_kind != self._scheduler_kind:
+                    raise ValueError(
+                        "checkpoint scheduler kind does not match the configured scheduler: "
+                        f"{saved_kind!r} != {self._scheduler_kind!r}"
+                    )
+                self._post_warmup_step = int(
+                    scheduler_progress.get("post_warmup_step", self._post_warmup_step)
+                )
+                if self._scheduler_kind == "cosine":
+                    self._cosine_total_steps = int(
+                        scheduler_progress.get("cosine_total_steps", self._cosine_total_steps)
+                    )
+            elif self._scheduler_kind == "cosine":
+                # Legacy checkpoints predate scheduler_progress_state.  Their optimizer LR is
+                # correct, but leaving this counter at zero makes the first resumed batch jump
+                # back to the initial LR.  global_step is the exact number of completed batch
+                # updates, so it reconstructs the custom per-batch cosine position.
+                self._post_warmup_step = max(0, self.global_step - self.warmup_batches)
+            self._post_warmup_step = max(
+                0, min(self._post_warmup_step, self._cosine_total_steps)
+            )
             start_epoch = int(ckpt.get("epoch", -1)) + 1
             if isinstance(ckpt.get("e3trans_ema_state_dict"), dict):
                 self._ema_state = {
@@ -1651,6 +1675,11 @@ class ForceTrainer:
             "e3trans_state_dict": self._raw_model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scheduler_state_dict": self._scheduler.state_dict() if self._scheduler is not None else None,
+            "scheduler_progress_state": {
+                "kind": self._scheduler_kind,
+                "post_warmup_step": int(self._post_warmup_step),
+                "cosine_total_steps": int(self._cosine_total_steps),
+            },
             "dtype": str(self.dtype).replace("torch.", ""),
             "max_radius": float(self.max_radius),
             "tensor_product_mode": self.tensor_product_mode,

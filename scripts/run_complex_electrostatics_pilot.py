@@ -46,8 +46,22 @@ def main() -> int:
     parser.add_argument("--data-manifest", type=Path, required=True)
     parser.add_argument("--model-index", type=int, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--resume-checkpoint",
+        type=Path,
+        help="resume the selected model from a MACE-ICTC checkpoint",
+    )
+    parser.add_argument(
+        "--resume-training-state",
+        action="store_true",
+        help="restore optimizer/global-step/epoch state with --resume-checkpoint",
+    )
     parser.add_argument("--dry-run", action="store_true", help="write the resolved command without launching training")
     args = parser.parse_args()
+    if args.resume_training_state and args.resume_checkpoint is None:
+        parser.error("--resume-training-state requires --resume-checkpoint")
+    if args.resume_checkpoint is not None and not args.resume_checkpoint.is_file():
+        parser.error(f"resume checkpoint does not exist: {args.resume_checkpoint}")
     meta = json.loads(args.data_manifest.read_text())
     if meta.get("contains_explicit_water") is not False:
         raise RuntimeError("pilot requires manifest field contains_explicit_water=false")
@@ -84,6 +98,10 @@ def main() -> int:
             command += ["--long-range-max-multipole-l", "2"]
             if boundary != "nonperiodic":
                 command += ["--long-range-mesh-fft-full-ewald"]
+    if args.resume_checkpoint is not None:
+        command += ["--resume-checkpoint", str(args.resume_checkpoint.resolve())]
+        if args.resume_training_state:
+            command += ["--resume-training-state"]
     (args.output_dir / name).mkdir(parents=True, exist_ok=True)
     (args.output_dir / "atomic_reference_fit.json").write_text(json.dumps({
         "theory_id": meta["theory_id"],
