@@ -30,6 +30,21 @@ GRAPH_KEYS = {
     "disp_edge_shifts",
 }
 
+STRUCTURE_KEYS = ("A", "pos", "cell")
+LABEL_KEYS = ("y", "force", "stress")
+
+
+def update_digest(digest, group_name: str, dataset_name: str, dataset) -> None:
+    """Hash ordered sample identity without depending on HDF5 byte layout."""
+    value = np.asarray(dataset[()])
+    digest.update(group_name.encode())
+    digest.update(b"\0")
+    digest.update(dataset_name.encode())
+    digest.update(b"\0")
+    digest.update(value.dtype.str.encode())
+    digest.update(np.asarray(value.shape, dtype=np.int64).tobytes())
+    digest.update(np.ascontiguousarray(value).tobytes())
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -65,6 +80,10 @@ def rebuild(source: Path, destination: Path, short_cutoff: float, dispersion_cut
     dispersion_beyond_short = 0
     max_atoms = 0
     node_counts = []
+    source_structure_digest = hashlib.sha256()
+    destination_structure_digest = hashlib.sha256()
+    source_label_digest = hashlib.sha256()
+    destination_label_digest = hashlib.sha256()
 
     with h5py.File(source, "r") as src_h5, h5py.File(destination, "x") as dst_h5:
         for name, value in src_h5.attrs.items():
@@ -77,6 +96,13 @@ def rebuild(source: Path, destination: Path, short_cutoff: float, dispersion_cut
             for name in src_group.keys():
                 if name not in GRAPH_KEYS:
                     src_h5.copy(src_group[name], dst_group, name=name)
+
+            for name in STRUCTURE_KEYS:
+                update_digest(source_structure_digest, key, name, src_group[name])
+                update_digest(destination_structure_digest, key, name, dst_group[name])
+            for name in LABEL_KEYS:
+                update_digest(source_label_digest, key, name, src_group[name])
+                update_digest(destination_label_digest, key, name, dst_group[name])
 
             positions = np.asarray(src_group["pos"][:], dtype=np.float64)
             cell = np.asarray(src_group["cell"][:], dtype=np.float64)
@@ -118,6 +144,17 @@ def rebuild(source: Path, destination: Path, short_cutoff: float, dispersion_cut
         destination.unlink()
         raise ValueError("dispersion graph contains no edges beyond the short-range cutoff")
 
+    source_structure_sha256 = source_structure_digest.hexdigest()
+    destination_structure_sha256 = destination_structure_digest.hexdigest()
+    source_label_sha256 = source_label_digest.hexdigest()
+    destination_label_sha256 = destination_label_digest.hexdigest()
+    if source_structure_sha256 != destination_structure_sha256:
+        destination.unlink()
+        raise ValueError("source/destination ordered structure hashes differ")
+    if source_label_sha256 != destination_label_sha256:
+        destination.unlink()
+        raise ValueError("source/destination ordered label hashes differ")
+
     np.savez(
         str(destination) + ".counts.npz",
         node_counts=np.asarray(node_counts, dtype=np.int64),
@@ -129,6 +166,16 @@ def rebuild(source: Path, destination: Path, short_cutoff: float, dispersion_cut
         "source_sha256": sha256(source),
         "destination_sha256": sha256(destination),
         "samples": len(short_counts),
+        "ordered_structure_sha256": {
+            "source": source_structure_sha256,
+            "destination": destination_structure_sha256,
+            "match": True,
+        },
+        "ordered_label_sha256": {
+            "source": source_label_sha256,
+            "destination": destination_label_sha256,
+            "match": True,
+        },
         "short_cutoff_A": short_cutoff,
         "dispersion_cutoff_A": dispersion_cutoff,
         "short_edges": {

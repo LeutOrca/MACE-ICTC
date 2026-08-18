@@ -39,6 +39,16 @@ def test_rebuild_writes_independent_edge_families(tmp_path):
         assert bool(handle.attrs["explicit_dispersion_edges"])
         assert group["A"][:].tolist() == [6, 6, 6]
     assert summary["dispersion_edges"]["count_beyond_short_cutoff"] == 2
+    assert summary["ordered_structure_sha256"]["match"]
+    assert (
+        summary["ordered_structure_sha256"]["source"]
+        == summary["ordered_structure_sha256"]["destination"]
+    )
+    assert summary["ordered_label_sha256"]["match"]
+    assert (
+        summary["ordered_label_sha256"]["source"]
+        == summary["ordered_label_sha256"]["destination"]
+    )
     counts = np.load(str(destination) + ".counts.npz")
     assert counts["node_counts"].tolist() == [3]
     assert counts["edge_counts"].tolist() == [4]
