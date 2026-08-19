@@ -360,6 +360,66 @@ def resolve_checkpoint_build_architecture(
     }
 
 
+def load_checkpoint_model_state(
+    model: Any,
+    state_dict: Mapping[str, Any],
+    *,
+    allow_missing_prefixes: tuple[str, ...] = (),
+    allow_legacy_energy_output_buffers: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Load weights while keeping legacy compatibility narrow and auditable."""
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    missing = list(incompatible[0])
+    unexpected = list(incompatible[1])
+    allowed_exact: set[str] = set()
+    if allow_legacy_energy_output_buffers:
+        for name in ("energy_output_scale", "energy_output_shift"):
+            value = getattr(model, name, None)
+            if torch.is_tensor(value):
+                allowed_exact.add(name)
+
+    invalid_missing = [
+        name
+        for name in missing
+        if name not in allowed_exact
+        and not any(name.startswith(prefix) for prefix in allow_missing_prefixes)
+    ]
+    if invalid_missing or unexpected:
+        raise RuntimeError(
+            "checkpoint state mismatch: "
+            f"invalid missing={invalid_missing}, unexpected={unexpected}"
+        )
+    return missing, unexpected
+
+
+def resolve_checkpoint_model_statistics(
+    checkpoint: Mapping[str, Any],
+    *,
+    fallback_avg_num_neighbors: float,
+    fallback_energy_output_scale: float,
+    fallback_energy_output_shift: float,
+) -> dict[str, float]:
+    """Resolve non-weighted model statistics, using backbone-data fallbacks for legacy files."""
+    metadata = get_arch_metadata(checkpoint)
+    scale = (
+        1.0
+        if metadata.get("energy_output_scale_enabled") is False
+        else metadata.get("energy_output_scale", fallback_energy_output_scale)
+    )
+    shift = (
+        0.0
+        if metadata.get("energy_output_shift_enabled") is False
+        else metadata.get("energy_output_shift", fallback_energy_output_shift)
+    )
+    return {
+        "avg_num_neighbors": float(
+            metadata.get("avg_num_neighbors", fallback_avg_num_neighbors)
+        ),
+        "energy_output_scale": float(scale),
+        "energy_output_shift": float(shift),
+    }
+
+
 def build_dispersion_model_hyperparameters(
     checkpoint: Mapping[str, Any],
     architecture: Mapping[str, Any],
@@ -368,6 +428,8 @@ def build_dispersion_model_hyperparameters(
     dispersion_cutoff: float,
     dispersion_switch_start: float,
     avg_num_neighbors: float | None = None,
+    energy_output_scale: float | None = None,
+    energy_output_shift: float | None = None,
     mbd_operator_backend: str = "edge_sparse",
 ) -> dict[str, Any]:
     """Return checkpoint metadata describing the model that was actually built."""
@@ -409,6 +471,12 @@ def build_dispersion_model_hyperparameters(
     )
     if avg_num_neighbors is not None:
         metadata["avg_num_neighbors"] = float(avg_num_neighbors)
+    if energy_output_scale is not None:
+        metadata["energy_output_scale_enabled"] = True
+        metadata["energy_output_scale"] = float(energy_output_scale)
+    if energy_output_shift is not None:
+        metadata["energy_output_shift_enabled"] = True
+        metadata["energy_output_shift"] = float(energy_output_shift)
     return metadata
 
 

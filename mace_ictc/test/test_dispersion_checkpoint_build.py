@@ -10,7 +10,9 @@ from mace_ictc.models.dispersion import (
 )
 from mace_ictc.utils.checkpoint_metadata import (
     build_dispersion_model_hyperparameters,
+    load_checkpoint_model_state,
     resolve_checkpoint_build_architecture,
+    resolve_checkpoint_model_statistics,
 )
 
 
@@ -123,3 +125,157 @@ def test_dispersion_metadata_records_actual_architecture_and_graph_contract() ->
             "pairwise-c6", mbd_operator_backend="edge_sparse"
         )
     )
+
+
+def test_remote_force_loader_uses_checkpoint_architecture(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import evaluate_remote_force_models as evaluator
+
+    state_dict = _state_dict(interactions=1, channels=64)
+    checkpoint = {
+        "e3trans_state_dict": state_dict,
+        "atomic_energy_keys": torch.tensor([1]),
+        "atomic_energy_values": torch.tensor([0.0]),
+        "max_radius": 5.0,
+        "dtype": "float64",
+        "model_hyperparameters": {
+            "irreps_output_conv_channels": 64,
+            "lmax": 2,
+            "ictd_fix_edge_lmax": 2,
+            "num_interaction": 1,
+            "save_contraction_order": 3,
+            "function_type": "bessel",
+            "ictd_fix_product_backend": "ictd-bridge-u",
+        },
+    }
+    checkpoint_path = tmp_path / "l1.pth"
+    torch.save(checkpoint, checkpoint_path)
+    captured = {}
+
+    class DummyModel:
+        def load_state_dict(self, loaded_state, *, strict):
+            assert loaded_state is not None
+            return [], []
+
+    def fake_build(args, *unused):
+        captured.update(
+            channels=args.channels,
+            num_interaction=args.num_interaction,
+            correlation=args.correlation,
+            function_type=args.function_type,
+            max_radius=args.max_radius,
+        )
+        return DummyModel()
+
+    monkeypatch.setattr(evaluator, "build_model_from_args", fake_build)
+    monkeypatch.setattr(evaluator, "_avg_num_neighbors_from_h5", lambda unused: 4.0)
+    monkeypatch.setattr(
+        evaluator,
+        "_atomic_inter_scale_shift_from_h5",
+        lambda *args, **kwargs: (1.0, 0.0),
+    )
+    monkeypatch.setattr(
+        evaluator,
+        "MyE3NNCalculator",
+        lambda **kwargs: kwargs,
+    )
+
+    calculator = evaluator.load_calculator(
+        "short_range", checkpoint_path, torch.device("cpu"), data_dir=tmp_path
+    )
+
+    assert captured == {
+        "channels": 64,
+        "num_interaction": 1,
+        "correlation": 3,
+        "function_type": "bessel",
+        "max_radius": 5.0,
+    }
+    assert calculator["max_radius"] == 5.0
+
+
+def test_d3_delta_force_response_metrics_report_norm_and_direction() -> None:
+    import numpy as np
+
+    from scripts.evaluate_d3_delta_models import force_response_metrics
+
+    reference = np.asarray([[1.0, 0.0, 0.0], [0.0, -2.0, 0.0]])
+    prediction = 2.0 * reference
+
+    metrics = force_response_metrics(prediction, reference)
+
+    assert metrics["force_response_ratio"] == pytest.approx(2.0)
+    assert metrics["force_response_cosine"] == pytest.approx(1.0)
+    assert metrics["reference_force_norm"] == pytest.approx(np.sqrt(5.0))
+    assert metrics["predicted_force_norm"] == pytest.approx(2.0 * np.sqrt(5.0))
+
+
+def test_legacy_checkpoint_allows_only_recomputed_output_buffers() -> None:
+    class LegacyCompatibleModel:
+        energy_output_scale = torch.tensor(1.314921)
+        energy_output_shift = torch.tensor(820.629700)
+
+        def load_state_dict(self, state_dict, *, strict):
+            assert strict is False
+            return ["energy_output_scale", "energy_output_shift"], []
+
+    load_checkpoint_model_state(
+        LegacyCompatibleModel(),
+        {},
+        allow_legacy_energy_output_buffers=True,
+    )
+
+
+def test_checkpoint_loader_still_rejects_missing_structural_weights() -> None:
+    class BrokenModel:
+        energy_output_scale = torch.tensor(1.0)
+        energy_output_shift = torch.tensor(0.0)
+
+        def load_state_dict(self, state_dict, *, strict):
+            return ["products.0.linear.weight"], []
+
+    with pytest.raises(RuntimeError, match="products.0.linear.weight"):
+        load_checkpoint_model_state(
+            BrokenModel(),
+            {},
+            allow_legacy_energy_output_buffers=True,
+        )
+
+
+def test_checkpoint_model_statistics_prefer_metadata_over_fallback() -> None:
+    checkpoint = {
+        "model_hyperparameters": {
+            "avg_num_neighbors": 21.5,
+            "energy_output_scale_enabled": True,
+            "energy_output_scale": 27.7,
+            "energy_output_shift_enabled": True,
+            "energy_output_shift": 767.2,
+        }
+    }
+
+    statistics = resolve_checkpoint_model_statistics(
+        checkpoint,
+        fallback_avg_num_neighbors=99.0,
+        fallback_energy_output_scale=98.0,
+        fallback_energy_output_shift=97.0,
+    )
+
+    assert statistics == {
+        "avg_num_neighbors": 21.5,
+        "energy_output_scale": 27.7,
+        "energy_output_shift": 767.2,
+    }
+
+
+def test_legacy_checkpoint_model_statistics_use_backbone_data_fallback() -> None:
+    statistics = resolve_checkpoint_model_statistics(
+        {},
+        fallback_avg_num_neighbors=42.645,
+        fallback_energy_output_scale=1.314921,
+        fallback_energy_output_shift=820.6297,
+    )
+
+    assert statistics["avg_num_neighbors"] == pytest.approx(42.645)
+    assert statistics["energy_output_scale"] == pytest.approx(1.314921)
+    assert statistics["energy_output_shift"] == pytest.approx(820.6297)

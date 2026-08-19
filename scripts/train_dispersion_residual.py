@@ -34,6 +34,14 @@ from mace_ictc.data import H5Dataset, collate_fn_h5
 from mace_ictc.utils.config import ModelConfig
 from mace_ictc.models.pure_cartesian_ictd_fix import PureCartesianICTDFix
 from mace_ictc.training.train_loop import _DEFAULT_E0_KEYS, _DEFAULT_E0_VALUES
+from mace_ictc.utils.checkpoint_metadata import (
+    build_dispersion_model_hyperparameters,
+    get_arch_metadata,
+    get_checkpoint_e3_state_dict,
+    load_checkpoint_model_state,
+    resolve_checkpoint_build_architecture,
+    resolve_checkpoint_model_statistics,
+)
 
 log = logging.getLogger("residual_disp")
 
@@ -75,6 +83,8 @@ def main(argv=None):
     ap.add_argument("--train-prefix", default="train")
     ap.add_argument("--val-prefix", default="val")
     ap.add_argument("--backbone-checkpoint", required=True, help="frozen short-range backbone (model_sr.pth)")
+    ap.add_argument("--backbone-data-dir", default=None,
+                    help="training-data directory used to reconstruct legacy backbone statistics")
     ap.add_argument("--mode", choices=RESIDUAL_MODES, default="c6")
     ap.add_argument("--checkpoint", default="model_disp_residual.pth")
     ap.add_argument("--final-checkpoint", default=None)
@@ -113,6 +123,8 @@ def main(argv=None):
     ap.add_argument("--backbone-rmse-tolerance", type=float, default=1e-3)
     ap.add_argument("--preflight-only", action="store_true",
                     help="Run graph/checkpoint/backbone parity validation and exit before optimization.")
+    ap.add_argument("--checkpoint-every", type=int, default=0,
+                    help="Also save a restartable milestone every N completed epochs (0 disables).")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -121,23 +133,27 @@ def main(argv=None):
 
     # ---- build model from backbone checkpoint (preserves architecture) ----
     ck = torch.load(args.backbone_checkpoint, map_location="cpu", weights_only=False)
-    sd = ck["e3trans_state_dict"] if "e3trans_state_dict" in ck else ck
+    sd, state_source = get_checkpoint_e3_state_dict(ck)
 
-    # reconstruct ModelConfig from checkpoint metadata (fall back to CLI args)
     th = ck.get("training_hyperparameters", {}) if isinstance(ck.get("training_hyperparameters"), dict) else {}
-    # infer channels from the first interaction message_linear weight (robust)
-    infer_channels = None
-    for k, v in sd.items():
-        if "message_linear.weights.0" in k:
-            infer_channels = int(v.shape[-1])
-            break
-    channels = int(th.get("channels", infer_channels or args.channels))
-    num_interaction = int(th.get("num_interaction", args.num_interaction))
-    correlation = int(th.get("correlation", args.correlation))
-    max_radius = float(th.get("max_radius", args.max_radius))
-    lmax = int(th.get("lmax", args.lmax))
+    architecture = resolve_checkpoint_build_architecture(
+        ck,
+        state_dict=sd,
+        fallback_channels=args.channels,
+        fallback_lmax=args.lmax,
+        fallback_max_ell=args.max_ell,
+        fallback_num_interaction=args.num_interaction,
+        fallback_correlation=args.correlation,
+        fallback_max_radius=args.max_radius,
+    )
+    channels = architecture["channels"]
+    num_interaction = architecture["num_interaction"]
+    correlation = architecture["correlation"]
+    max_radius = architecture["max_radius"]
+    lmax = architecture["lmax"]
     print(f"[residual] inferred channels={channels} interactions={num_interaction} "
-          f"correlation={correlation} max_radius={max_radius} lmax={lmax}")
+          f"correlation={correlation} max_radius={max_radius} lmax={lmax} "
+          f"state={state_source}")
 
     keys = ck.get("atomic_energy_keys", _DEFAULT_E0_KEYS)
     values = ck.get("atomic_energy_values", _DEFAULT_E0_VALUES)
@@ -148,14 +164,14 @@ def main(argv=None):
     from mace_ictc.cli.train import build_arg_parser
     parser = build_arg_parser()
     model_args = [
-        "--data-dir", args.data_dir,
+        "--data-dir", args.backbone_data_dir or args.data_dir,
         "--channels", str(channels),
         "--lmax", str(lmax),
-        "--max-ell", str(args.max_ell),
+        "--max-ell", str(architecture["max_ell"]),
         "--num-interaction", str(num_interaction),
         "--correlation", str(correlation),
-        "--function-type", "bessel",
-        "--product-backend", "ictd-bridge-u",
+        "--function-type", architecture["function_type"],
+        "--product-backend", architecture["product_backend"],
         "--max-radius", str(max_radius),
         "--long-range-dispersion-mode", "pairwise-c6" if args.mode == "c6" else "mbd-slq",
         "--dispersion-cutoff", str(args.dispersion_cutoff),
@@ -179,22 +195,33 @@ def main(argv=None):
         _avg_num_neighbors_from_h5,
     )
     train_h5 = os.path.join(args.data_dir, f"processed_{args.train_prefix}.h5")
-    ann = _avg_num_neighbors_from_h5(train_h5)
-    scale, shift = _atomic_inter_scale_shift_from_h5(
-        train_h5,
+    backbone_train_h5 = os.path.join(
+        args.backbone_data_dir or args.data_dir, "processed_train.h5"
+    )
+    fallback_ann = _avg_num_neighbors_from_h5(backbone_train_h5)
+    fallback_scale, fallback_shift = _atomic_inter_scale_shift_from_h5(
+        backbone_train_h5,
         atomic_energy_keys=keys,
         atomic_energy_values=values,
         scaling=m_args.scaling,
     )
+    statistics = resolve_checkpoint_model_statistics(
+        ck,
+        fallback_avg_num_neighbors=fallback_ann,
+        fallback_energy_output_scale=fallback_scale,
+        fallback_energy_output_shift=fallback_shift,
+    )
+    ann = statistics["avg_num_neighbors"]
+    scale = statistics["energy_output_scale"]
+    shift = statistics["energy_output_shift"]
     print(f"[residual] avg_num_neighbors={ann:.4f} scale={scale:.6f} shift={shift:.6f}")
     model = _bma(m_args, device, torch.float64, ann, scale, shift, keys)
-    missing, unexpected = model.load_state_dict(sd, strict=False)  # dispersion head starts fresh
-    invalid_missing = [name for name in missing if not name.startswith("dispersion.")]
-    if invalid_missing or unexpected:
-        raise RuntimeError(
-            f"backbone checkpoint mismatch: non-dispersion missing={invalid_missing}, "
-            f"unexpected={unexpected}"
-        )
+    load_checkpoint_model_state(
+        model,
+        sd,
+        allow_missing_prefixes=("dispersion.",),
+        allow_legacy_energy_output_buffers=not bool(get_arch_metadata(ck)),
+    )
     model.to(device)
 
     # ---- backbone-only twin (no dispersion) for residual computation ----
@@ -375,6 +402,16 @@ def main(argv=None):
         ck2["max_radius"] = max_radius
         ck2["dispersion_cutoff"] = float(args.dispersion_cutoff)
         ck2["dispersion_switch_start"] = float(args.dispersion_switch_start)
+        ck2["model_hyperparameters"] = build_dispersion_model_hyperparameters(
+            ck,
+            architecture,
+            dispersion_mode="pairwise-c6" if args.mode == "c6" else "mbd-slq",
+            dispersion_cutoff=args.dispersion_cutoff,
+            dispersion_switch_start=args.dispersion_switch_start,
+            avg_num_neighbors=ann,
+            energy_output_scale=scale,
+            energy_output_shift=shift,
+        )
         ck2["training_hyperparameters"] = dict(th, **{
             "residual_label_training": True,
             "residual_mode": args.mode,
@@ -453,6 +490,17 @@ def main(argv=None):
             if va["loss"] < best:
                 best = va["loss"]
                 save_checkpoint(args.checkpoint, ep, kind="best_validation", val_loss=best)
+            if args.checkpoint_every > 0 and (ep + 1) % args.checkpoint_every == 0:
+                base = Path(args.checkpoint)
+                milestone = base.with_name(
+                    f"{base.stem}_epoch{ep + 1:04d}{base.suffix}"
+                )
+                save_checkpoint(
+                    milestone,
+                    ep,
+                    kind=f"milestone_epoch_{ep + 1}",
+                    val_loss=va["loss"],
+                )
             mbd_diag = diag.get("mbd", {})
             if int(mbd_diag.get("pd_guard_triggered", 0)) > 0:
                 raise RuntimeError(
