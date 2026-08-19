@@ -1002,6 +1002,27 @@ def _cueq_o3_irreps(channels: int, lmax: int):
     return cue.Irreps(_cueq_o3_e3nn_group(), " + ".join(terms))
 
 
+def _ensure_cueq_torch_compatibility() -> None:
+    """Bridge the cuEq 0.10 tracing probe to the PyTorch 2.6 API name.
+
+    cuEquivariance 0.10.0 calls ``torch.fx._symbolic_trace.is_fx_symbolic_tracing``.
+    PyTorch 2.6 exposes the same internal flag as ``is_fx_tracing`` instead.  The
+    fallback is intentionally a narrow alias: it changes no tracing behavior and
+    keeps the optional cuEq path usable without pinning or replacing the project
+    environment.
+    """
+    symbolic_trace = torch.fx._symbolic_trace
+    if hasattr(symbolic_trace, "is_fx_symbolic_tracing"):
+        return
+    is_fx_tracing = getattr(symbolic_trace, "is_fx_tracing", None)
+    if is_fx_tracing is None:
+        raise RuntimeError(
+            "cuEquivariance requires torch.fx._symbolic_trace.is_fx_symbolic_tracing "
+            "or its is_fx_tracing equivalent"
+        )
+    symbolic_trace.is_fx_symbolic_tracing = is_fx_tracing
+
+
 class CueqMaceSymmetricContractionSO3(nn.Module):
     """MACE symmetric contraction accelerated by cuEquivariance.
 
@@ -1036,6 +1057,7 @@ class CueqMaceSymmetricContractionSO3(nn.Module):
 
         try:
             import cuequivariance as cue
+            _ensure_cueq_torch_compatibility()
             import cuequivariance_torch as cuet
         except Exception as exc:  # pragma: no cover - optional accelerator dependency
             raise RuntimeError(
