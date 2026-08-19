@@ -14,6 +14,7 @@ the source as atomic units and writes Angstrom, eV, and eV/Angstrom outputs.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -26,6 +27,14 @@ from matscipy.neighbours import neighbour_list
 BOHR_TO_ANGSTROM = 0.529177210903
 HARTREE_TO_EV = 27.211386245988
 HARTREE_PER_BOHR_TO_EV_PER_ANG = HARTREE_TO_EV / BOHR_TO_ANGSTROM
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _as_forces(atoms, *, force_scale: float) -> np.ndarray:
@@ -79,12 +88,26 @@ def _split_indices(n: int, *, train: int, val: int, test: int, seed: int) -> dic
     }
 
 
-def _write_processed_h5(path: Path, frames, *, max_radius: float) -> dict[str, int]:
+def _write_processed_h5(
+    path: Path,
+    frames,
+    *,
+    max_radius: float,
+    source_indices=None,
+    attrs: dict | None = None,
+) -> dict[str, int]:
+    if source_indices is None:
+        source_indices = np.arange(len(frames), dtype=np.int64)
+    source_indices = np.asarray(source_indices, dtype=np.int64)
+    if source_indices.shape != (len(frames),):
+        raise ValueError("source_indices must contain one index per frame")
     node_counts = np.zeros(len(frames), dtype=np.int64)
     edge_counts = np.zeros(len(frames), dtype=np.int64)
     max_atoms = 0
     max_edges = 0
     with h5py.File(path, "w") as h5:
+        for key, value in (attrs or {}).items():
+            h5.attrs[key] = value
         for i, atoms in enumerate(frames):
             pos = np.asarray(atoms.positions, dtype=np.float64)
             z = np.asarray(atoms.numbers, dtype=np.int64)
@@ -110,6 +133,8 @@ def _write_processed_h5(path: Path, frames, *, max_radius: float) -> dict[str, i
             g.create_dataset("edge_shifts", data=shifts)
             g.create_dataset("cell", data=cell)
             g.create_dataset("stress", data=np.zeros((3, 3), dtype=np.float64))
+            g.create_dataset("total_charge", data=np.float64(0.0))
+            g.attrs["source_index"] = int(source_indices[i])
             node_counts[i] = int(pos.shape[0])
             edge_counts[i] = int(edge_src.shape[0])
             max_atoms = max(max_atoms, int(pos.shape[0]))
@@ -120,7 +145,7 @@ def _write_processed_h5(path: Path, frames, *, max_radius: float) -> dict[str, i
     return {"max_atoms": int(max_atoms), "max_edges": int(max_edges)}
 
 
-def main() -> None:
+def main(argv=None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--input", required=True, type=Path)
     p.add_argument("--out-dir", required=True, type=Path)
@@ -135,7 +160,7 @@ def main() -> None:
         default="atomic",
         help="atomic: Bohr/Hartree/Hartree-per-Bohr source; ev_angstrom: no conversion.",
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     if args.unit_system == "atomic":
         length_scale = BOHR_TO_ANGSTROM
@@ -161,9 +186,24 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     np.savez(args.out_dir / "split_indices.npz", **splits)
 
+    common_h5_attrs = {
+        "boundary": "periodic",
+        "contains_explicit_water": True,
+        "theory_id": "revPBE0-D3",
+        "total_charge_schema": "per_graph_scalar_v1",
+        "total_charge_e": 0.0,
+        "charge_background": "none",
+        "energy_unit": units_out["energy"],
+        "force_unit": units_out["forces"],
+        "length_unit": units_out["length"],
+    }
     meta = {
         "source": "BingqingCheng/ab-initio-thermodynamics-of-water training-set/dataset_1593.xyz",
         "source_url": "https://github.com/BingqingCheng/ab-initio-thermodynamics-of-water/tree/master/training-set",
+        "source_path": str(args.input.resolve()),
+        "source_sha256": _sha256(args.input),
+        "processed_data_dir": str(args.out_dir.resolve()),
+        **common_h5_attrs,
         "unit_system": args.unit_system,
         "units_assumed_input": units_in,
         "units_written": units_out,
@@ -176,6 +216,9 @@ def main() -> None:
         "seed": int(args.seed),
         "max_radius": float(args.max_radius),
         "splits": {k: int(v.shape[0]) for k, v in splits.items()},
+        "split_counts": {k: int(v.shape[0]) for k, v in splits.items()},
+        "source_indices": {k: [int(i) for i in v] for k, v in splits.items()},
+        "split_rule": "seeded random permutation without replacement",
         "atomic_numbers": sorted({int(z) for atoms in frames for z in atoms.numbers}),
         "natoms": int(len(frames[0])) if frames else 0,
         "pbc": [bool(x) for x in frames[0].pbc] if frames else None,
@@ -185,13 +228,21 @@ def main() -> None:
     for split, idx in splits.items():
         split_frames = [frames[int(i)] for i in idx]
         write(str(args.out_dir / f"{split}.extxyz"), split_frames, format="extxyz")
-        h5_meta = _write_processed_h5(args.out_dir / f"processed_{split}.h5", split_frames, max_radius=args.max_radius)
+        h5_meta = _write_processed_h5(
+            args.out_dir / f"processed_{split}.h5",
+            split_frames,
+            max_radius=args.max_radius,
+            source_indices=idx,
+            attrs={**common_h5_attrs, "split": split},
+        )
         meta[f"{split}_path_extxyz"] = str(args.out_dir / f"{split}.extxyz")
         meta[f"{split}_path_h5"] = str(args.out_dir / f"processed_{split}.h5")
         meta[f"{split}_h5"] = h5_meta
 
     (args.out_dir / "metadata.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    (args.out_dir / "manifest.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
     print(json.dumps(meta, sort_keys=True))
+    return 0
 
 
 if __name__ == "__main__":
