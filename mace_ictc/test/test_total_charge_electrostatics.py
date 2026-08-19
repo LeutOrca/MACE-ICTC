@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import h5py
 import numpy as np
+import pytest
 import torch
 
 from mace_ictc.data.collate import collate_fn_h5
@@ -65,6 +66,37 @@ def test_nonperiodic_direct_coulomb_energy_force_and_batch_isolation():
     torch.testing.assert_close(grad.sum(dim=0), torch.zeros(3, dtype=torch.float64), atol=1e-12, rtol=0.0)
 
 
+def test_nonperiodic_direct_coulomb_chunking_matches_full_pair_reference():
+    pos_data = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.1, 0.3, -0.2],
+            [2.4, -0.4, 0.5],
+            [8.0, 0.0, 0.0],
+            [9.2, -0.2, 0.4],
+            [10.5, 0.5, -0.3],
+        ],
+        dtype=torch.float64,
+    )
+    batch = torch.tensor([0, 0, 0, 1, 1, 1])
+    source = torch.tensor(
+        [[1.0, -0.2], [-0.4, 0.7], [0.3, 0.5], [0.6, -0.1], [-0.2, 0.4], [0.8, 0.2]],
+        dtype=torch.float64,
+    )
+    full = NonperiodicDirectCoulombKernel(cutoff_radius=5.0, pair_chunk_size=64).double()
+    chunked = NonperiodicDirectCoulombKernel(cutoff_radius=5.0, pair_chunk_size=2).double()
+
+    pos_full = pos_data.clone().requires_grad_()
+    energy_full = full(pos_full, batch, source)
+    grad_full = torch.autograd.grad(energy_full.sum(), pos_full)[0]
+    pos_chunked = pos_data.clone().requires_grad_()
+    energy_chunked = chunked(pos_chunked, batch, source)
+    grad_chunked = torch.autograd.grad(energy_chunked.sum(), pos_chunked)[0]
+
+    torch.testing.assert_close(energy_chunked, energy_full, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(grad_chunked, grad_full, atol=1e-12, rtol=1e-12)
+
+
 def test_nonperiodic_multipoles_match_monopoles_and_rotate_invariantly():
     kernel = NonperiodicDirectCoulombKernel(cutoff_radius=2.0).double()
     pos = torch.tensor(
@@ -95,6 +127,71 @@ def test_nonperiodic_multipoles_match_monopoles_and_rotate_invariantly():
     grad = torch.autograd.grad(energy, pos)[0]
     assert torch.isfinite(grad).all()
     torch.testing.assert_close(grad.sum(dim=0), torch.zeros(3, dtype=torch.float64), atol=1e-10, rtol=0.0)
+
+
+def test_nonperiodic_multipole_chunking_matches_full_pair_reference():
+    pos_data = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.1, 0.3, -0.2],
+            [2.4, -0.4, 0.5],
+            [8.0, 0.0, 0.0],
+            [9.2, -0.2, 0.4],
+            [10.5, 0.5, -0.3],
+        ],
+        dtype=torch.float64,
+    )
+    batch = torch.tensor([0, 0, 0, 1, 1, 1])
+    monopole = torch.tensor(
+        [[1.0, -0.2], [-0.4, 0.7], [0.3, 0.5], [0.6, -0.1], [-0.2, 0.4], [0.8, 0.2]],
+        dtype=torch.float64,
+    )
+    dipole = torch.tensor(
+        [
+            [[0.2, -0.1, 0.3], [0.1, 0.0, -0.2]],
+            [[-0.3, 0.4, 0.1], [0.2, -0.1, 0.0]],
+            [[0.1, 0.2, -0.2], [-0.1, 0.3, 0.2]],
+            [[0.3, 0.1, 0.0], [0.0, -0.2, 0.1]],
+            [[-0.2, 0.2, 0.4], [0.1, 0.1, -0.3]],
+            [[0.0, -0.3, 0.2], [-0.2, 0.4, 0.1]],
+        ],
+        dtype=torch.float64,
+    )
+    quadrupole = torch.randn(6, 2, 3, 3, generator=torch.Generator().manual_seed(31), dtype=torch.float64)
+    quadrupole = 0.5 * (quadrupole + quadrupole.transpose(-1, -2))
+    full = NonperiodicDirectCoulombKernel(cutoff_radius=5.0, pair_chunk_size=64).double()
+    chunked = NonperiodicDirectCoulombKernel(cutoff_radius=5.0, pair_chunk_size=2).double()
+
+    pos_full = pos_data.clone().requires_grad_()
+    energy_full = full.multipole_energy(pos_full, batch, monopole, dipole, quadrupole)
+    grad_full = torch.autograd.grad(energy_full.sum(), pos_full)[0]
+    pos_chunked = pos_data.clone().requires_grad_()
+    energy_chunked = chunked.multipole_energy(pos_chunked, batch, monopole, dipole, quadrupole)
+    grad_chunked = torch.autograd.grad(energy_chunked.sum(), pos_chunked)[0]
+
+    torch.testing.assert_close(energy_chunked, energy_full, atol=1e-11, rtol=1e-11)
+    torch.testing.assert_close(grad_chunked, grad_full, atol=1e-10, rtol=1e-10)
+
+
+def test_nonperiodic_direct_coulomb_rejects_nonpositive_pair_chunk_size():
+    with pytest.raises(ValueError, match="pair_chunk_size"):
+        NonperiodicDirectCoulombKernel(pair_chunk_size=0)
+
+
+def test_nonperiodic_chunked_force_graph_supports_second_derivatives():
+    kernel = NonperiodicDirectCoulombKernel(cutoff_radius=2.0, pair_chunk_size=2).double()
+    pos = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.8, 0.2, -0.1], [2.4, -0.3, 0.4]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    batch = torch.zeros(3, dtype=torch.long)
+    charge = torch.tensor([[1.0], [0.4], [-0.2]], dtype=torch.float64)
+    energy = kernel(pos, batch, charge).sum()
+    force = -torch.autograd.grad(energy, pos, create_graph=True)[0]
+    curvature = torch.autograd.grad(force.square().sum(), pos)[0]
+    assert torch.isfinite(force).all()
+    assert torch.isfinite(curvature).all()
 
 
 def test_short_range_switch_is_smooth_at_both_endpoints():

@@ -124,46 +124,261 @@ def _switched_inverse_distance_derivatives(
     return derivatives
 
 
+@torch.jit.unused
+def _is_dynamo_compiling() -> bool:
+    dynamo = getattr(torch, "_dynamo", None)
+    is_compiling = getattr(dynamo, "is_compiling", None)
+    return is_compiling is not None and bool(is_compiling())
+
+
+class _DirectPairPotentialFunction(torch.autograd.Function):
+    """Recompute one direct-Coulomb block during backward instead of saving it."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        kernel: "NonperiodicDirectCoulombKernel",
+        pos_i: torch.Tensor,
+        pos_j: torch.Tensor,
+        source_j: torch.Tensor,
+        batch_i: torch.Tensor,
+        batch_j: torch.Tensor,
+        row_ids: torch.Tensor,
+        col_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.kernel = kernel
+        ctx.save_for_backward(pos_i, pos_j, source_j, batch_i, batch_j, row_ids, col_ids)
+        with torch.no_grad():
+            return kernel._direct_pair_potential(
+                pos_i, pos_j, source_j, batch_i, batch_j, row_ids, col_ids
+            )
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        pos_i, pos_j, source_j, batch_i, batch_j, row_ids, col_ids = ctx.saved_tensors
+        needs = ctx.needs_input_grad
+        create_graph = torch.is_grad_enabled()
+        grad_pos_i = grad_pos_j = grad_source_j = None
+        active_inputs: list[torch.Tensor] = []
+        active_names: list[str] = []
+        for name, value, need in (
+            ("pos_i", pos_i, needs[1]),
+            ("pos_j", pos_j, needs[2]),
+            ("source_j", source_j, needs[3]),
+        ):
+            if need:
+                active_inputs.append(value)
+                active_names.append(name)
+        if active_inputs:
+            pos_i_r, pos_j_r, source_j_r = pos_i, pos_j, source_j
+            for name, value in zip(active_names, active_inputs):
+                if name == "pos_i":
+                    pos_i_r = value
+                elif name == "pos_j":
+                    pos_j_r = value
+                else:
+                    source_j_r = value
+            with torch.enable_grad():
+                output = ctx.kernel._direct_pair_potential(
+                    pos_i_r, pos_j_r, source_j_r, batch_i, batch_j, row_ids, col_ids
+                )
+                gradients = torch.autograd.grad(
+                    output,
+                    active_inputs,
+                    grad_output,
+                    allow_unused=True,
+                    create_graph=create_graph,
+                )
+            for name, gradient in zip(active_names, gradients):
+                if name == "pos_i":
+                    grad_pos_i = gradient
+                elif name == "pos_j":
+                    grad_pos_j = gradient
+                else:
+                    grad_source_j = gradient
+        return None, grad_pos_i, grad_pos_j, grad_source_j, None, None, None, None
+
+
+class _MultipolePairEnergyFunction(torch.autograd.Function):
+    """Recompute one multipole block during backward instead of saving it."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        kernel: "NonperiodicDirectCoulombKernel",
+        pos_i: torch.Tensor,
+        pos_j: torch.Tensor,
+        q_i: torch.Tensor,
+        q_j: torch.Tensor,
+        mu_i: torch.Tensor,
+        mu_j: torch.Tensor,
+        Q_i: torch.Tensor,
+        Q_j: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.kernel = kernel
+        ctx.save_for_backward(pos_i, pos_j, q_i, q_j, mu_i, mu_j, Q_i, Q_j)
+        with torch.no_grad():
+            return kernel._multipole_pair_energy(
+                pos_i, pos_j, q_i, q_j, mu_i, mu_j, Q_i, Q_j
+            )
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        pos_i, pos_j, q_i, q_j, mu_i, mu_j, Q_i, Q_j = ctx.saved_tensors
+        needs = ctx.needs_input_grad
+        create_graph = torch.is_grad_enabled()
+        values = (pos_i, pos_j, q_i, q_j, mu_i, mu_j, Q_i, Q_j)
+        active_inputs: list[torch.Tensor] = []
+        active_indices: list[int] = []
+        for index, (value, need) in enumerate(zip(values, needs[1:]), start=1):
+            if need:
+                active_inputs.append(value)
+                active_indices.append(index)
+        gradients: list[torch.Tensor | None] = [None] * len(values)
+        if active_inputs:
+            recompute_values = list(values)
+            for index, value in zip(active_indices, active_inputs):
+                recompute_values[index - 1] = value
+            with torch.enable_grad():
+                output = ctx.kernel._multipole_pair_energy(*recompute_values)
+                active_gradients = torch.autograd.grad(
+                    output,
+                    active_inputs,
+                    grad_output,
+                    allow_unused=True,
+                    create_graph=create_graph,
+                )
+            for index, gradient in zip(active_indices, active_gradients):
+                gradients[index - 1] = gradient
+        return (None, *gradients)
+
+
 class NonperiodicDirectCoulombKernel(nn.Module):
     """Vacuum direct Coulomb sum with smooth short-range separation.
 
     This operates on the supplied Cartesian positions directly and never embeds a
-    molecule in an artificial periodic box.  The returned per-atom partition sums
-    to ``sum_{i<j,c} q_ic q_jc / r_ij`` (in model energy units).
+    molecule in an artificial periodic box.  Pair interactions are evaluated in
+    row/column blocks so peak pair-tensor memory is bounded by
+    ``O(pair_chunk_size**2)`` rather than ``O(N**2)``.  The returned per-atom
+    partition sums to ``sum_{i<j,c} q_ic q_jc / r_ij`` (in model energy units).
+    During autograd-enabled execution, blocks use a recompute-on-backward custom
+    autograd path so the saved activation memory remains bounded as well.
     """
 
-    def __init__(self, cutoff_radius: float = 5.0, distance_floor: float = 1.0e-8):
+    def __init__(
+        self,
+        cutoff_radius: float = 5.0,
+        distance_floor: float = 1.0e-8,
+        pair_chunk_size: int = 256,
+    ):
         super().__init__()
         self.cutoff_radius = float(cutoff_radius)
         self.distance_floor = float(distance_floor)
+        self.pair_chunk_size = int(pair_chunk_size)
+        if self.pair_chunk_size <= 0:
+            raise ValueError(f"pair_chunk_size must be positive, got {pair_chunk_size}")
+
+    def _direct_pair_potential(
+        self,
+        pos_i: torch.Tensor,
+        pos_j: torch.Tensor,
+        source_j: torch.Tensor,
+        batch_i: torch.Tensor,
+        batch_j: torch.Tensor,
+        row_ids: torch.Tensor,
+        col_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        disp = pos_i.unsqueeze(1) - pos_j.unsqueeze(0)
+        distance = _safe_vector_norm(disp, dim=-1, floor=self.distance_floor)
+        same_graph = batch_i.unsqueeze(1) == batch_j.unsqueeze(0)
+        different_atom = row_ids.unsqueeze(1) != col_ids.unsqueeze(0)
+        kernel = _smooth_long_range_switch(distance, self.cutoff_radius) / distance
+        kernel = (kernel * (same_graph & different_atom).to(dtype=kernel.dtype)).to(
+            dtype=source_j.dtype
+        )
+        return kernel @ source_j
+
+    @torch.jit.unused
+    def _custom_direct_pair_potential(
+        self,
+        pos_i: torch.Tensor,
+        pos_j: torch.Tensor,
+        source_j: torch.Tensor,
+        batch_i: torch.Tensor,
+        batch_j: torch.Tensor,
+        row_ids: torch.Tensor,
+        col_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        return _DirectPairPotentialFunction.apply(
+            self, pos_i, pos_j, source_j, batch_i, batch_j, row_ids, col_ids
+        )
 
     def forward(self, pos: torch.Tensor, batch: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
-        disp = pos.unsqueeze(1) - pos.unsqueeze(0)
-        distance = _safe_vector_norm(disp, dim=-1, floor=self.distance_floor)
-        same_graph = batch.unsqueeze(1) == batch.unsqueeze(0)
-        eye = torch.eye(pos.size(0), dtype=torch.bool, device=pos.device)
-        kernel = _smooth_long_range_switch(distance, self.cutoff_radius) / distance
-        kernel = (kernel * (same_graph & (~eye)).to(dtype=kernel.dtype)).to(dtype=source.dtype)
-        potential = kernel @ source
-        return 0.5 * (source * potential).sum(dim=-1, keepdim=True)
+        n_atoms = pos.size(0)
+        if n_atoms == 0:
+            return source.new_zeros((0, 1))
 
-    def multipole_energy(
+        atom_energy: list[torch.Tensor] = []
+        for row_start in range(0, n_atoms, self.pair_chunk_size):
+            row_end = min(row_start + self.pair_chunk_size, n_atoms)
+            pos_i = pos[row_start:row_end]
+            source_i = source[row_start:row_end]
+            row_ids = torch.arange(row_start, row_end, device=pos.device)
+            row_energy = source_i.new_zeros((row_end - row_start, 1))
+            for col_start in range(0, n_atoms, self.pair_chunk_size):
+                col_end = min(col_start + self.pair_chunk_size, n_atoms)
+                pos_j = pos[col_start:col_end]
+                source_j = source[col_start:col_end]
+                col_ids = torch.arange(col_start, col_end, device=pos.device)
+                pair_args = (
+                    pos_i,
+                    pos_j,
+                    source_j,
+                    batch[row_start:row_end],
+                    batch[col_start:col_end],
+                    row_ids,
+                    col_ids,
+                )
+                if torch.jit.is_scripting():
+                    potential = self._direct_pair_potential(*pair_args)
+                else:
+                    use_custom = (
+                        torch.is_grad_enabled()
+                        and not torch.jit.is_tracing()
+                        and not _is_dynamo_compiling()
+                        and any(argument.requires_grad for argument in pair_args)
+                    )
+                    if use_custom:
+                        potential = self._custom_direct_pair_potential(
+                            pos_i,
+                            pos_j,
+                            source_j,
+                            batch[row_start:row_end],
+                            batch[col_start:col_end],
+                            row_ids,
+                            col_ids,
+                        )
+                    else:
+                        potential = self._direct_pair_potential(*pair_args)
+                row_energy = row_energy + 0.5 * (source_i * potential).sum(
+                    dim=-1, keepdim=True
+                )
+            atom_energy.append(row_energy)
+        return torch.cat(atom_energy, dim=0)
+
+    def _multipole_pair_energy(
         self,
-        pos: torch.Tensor,
-        batch: torch.Tensor,
-        monopole: torch.Tensor,
-        dipole: torch.Tensor | None = None,
-        quadrupole: torch.Tensor | None = None,
+        pos_i: torch.Tensor,
+        pos_j: torch.Tensor,
+        q_i: torch.Tensor,
+        q_j: torch.Tensor,
+        mu_i: torch.Tensor,
+        mu_j: torch.Tensor,
+        Q_i: torch.Tensor,
+        Q_j: torch.Tensor,
     ) -> torch.Tensor:
-        """Direct pair energy for Cartesian multipoles through quadrupole order.
-
-        The convention matches the reciprocal structure factor
-        ``S(k)=q+i*k.mu-0.5*k.Q.k``. Each pair is split equally between its two
-        atoms; channels are independent and summed in the returned atom energy.
-        """
-        q = monopole.unsqueeze(-1) if monopole.ndim == 1 else monopole
-        n_atoms, channels = q.shape
-        disp = pos.unsqueeze(1) - pos.unsqueeze(0)
+        """Evaluate one row/column block of the Cartesian multipole pair sum."""
+        disp = pos_i.unsqueeze(1) - pos_j.unsqueeze(0)
         distance = _safe_vector_norm(disp, dim=-1, floor=self.distance_floor)
         direction = disp / distance.unsqueeze(-1)
         radial = _switched_inverse_distance_derivatives(distance, self.cutoff_radius, order=4)
@@ -177,17 +392,15 @@ class NonperiodicDirectCoulombKernel(nn.Module):
         f4 = g3 * inv_r - 3.0 * g2 * inv_r.square() + 3.0 * g1 * inv_r.pow(3)
         e4 = g4 - 6.0 * g3 * inv_r + 15.0 * g2 * inv_r.square() - 15.0 * g1 * inv_r.pow(3)
 
-        qi, qj = q[:, None, :], q[None, :, :]
+        qi, qj = q_i[:, None, :], q_j[None, :, :]
         pair = qi * qj * g0.unsqueeze(-1)
 
-        mu = q.new_zeros((n_atoms, channels, 3)) if dipole is None else dipole
-        mui, muj = mu[:, None, :, :], mu[None, :, :, :]
+        mui, muj = mu_i[:, None, :, :], mu_j[None, :, :, :]
         pair = pair + g1.unsqueeze(-1) * torch.einsum(
             "ijcv,ijv->ijc", qi.unsqueeze(-1) * muj - qj.unsqueeze(-1) * mui, direction
         )
 
-        Q = q.new_zeros((n_atoms, channels, 3, 3)) if quadrupole is None else quadrupole
-        Qi, Qj = Q[:, None, :, :, :], Q[None, :, :, :, :]
+        Qi, Qj = Q_i[:, None, :, :, :], Q_j[None, :, :, :, :]
         t2 = 0.5 * (qi[..., None, None] * Qj + qj[..., None, None] * Qi)
         t2 = t2 - mui.unsqueeze(-1) * muj.unsqueeze(-2)
         trace_t2 = torch.diagonal(t2, dim1=-2, dim2=-1).sum(dim=-1)
@@ -222,11 +435,96 @@ class NonperiodicDirectCoulombKernel(nn.Module):
             trace_qi * trace_qj + 2.0 * qi_qj
         )
         pair = pair + 0.25 * d4_contract
+        return pair
 
-        same_graph = batch.unsqueeze(1) == batch.unsqueeze(0)
-        eye = torch.eye(n_atoms, dtype=torch.bool, device=pos.device)
-        pair = pair * (same_graph & (~eye)).unsqueeze(-1).to(dtype=pair.dtype)
-        return 0.5 * pair.sum(dim=(1, 2), keepdim=False).unsqueeze(-1)
+    @torch.jit.unused
+    def _custom_multipole_pair_energy(
+        self,
+        pos_i: torch.Tensor,
+        pos_j: torch.Tensor,
+        q_i: torch.Tensor,
+        q_j: torch.Tensor,
+        mu_i: torch.Tensor,
+        mu_j: torch.Tensor,
+        Q_i: torch.Tensor,
+        Q_j: torch.Tensor,
+    ) -> torch.Tensor:
+        return _MultipolePairEnergyFunction.apply(
+            self, pos_i, pos_j, q_i, q_j, mu_i, mu_j, Q_i, Q_j
+        )
+
+    def multipole_energy(
+        self,
+        pos: torch.Tensor,
+        batch: torch.Tensor,
+        monopole: torch.Tensor,
+        dipole: torch.Tensor | None = None,
+        quadrupole: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Direct pair energy for Cartesian multipoles through quadrupole order.
+
+        The convention matches the reciprocal structure factor
+        ``S(k)=q+i*k.mu-0.5*k.Q.k``. Each pair is split equally between its two
+        atoms; channels are independent and summed in the returned atom energy.
+        Pair blocks keep peak memory bounded for large nonperiodic systems.
+        """
+        q = monopole.unsqueeze(-1) if monopole.ndim == 1 else monopole
+        n_atoms, channels = q.shape
+        mu = q.new_zeros((n_atoms, channels, 3)) if dipole is None else dipole
+        Q = q.new_zeros((n_atoms, channels, 3, 3)) if quadrupole is None else quadrupole
+        if n_atoms == 0:
+            return q.new_zeros((0, 1))
+
+        atom_energy: list[torch.Tensor] = []
+        for row_start in range(0, n_atoms, self.pair_chunk_size):
+            row_end = min(row_start + self.pair_chunk_size, n_atoms)
+            row_ids = torch.arange(row_start, row_end, device=pos.device)
+            row_pair_energy = q[row_start:row_end].new_zeros(
+                (row_end - row_start, channels)
+            )
+            for col_start in range(0, n_atoms, self.pair_chunk_size):
+                col_end = min(col_start + self.pair_chunk_size, n_atoms)
+                pair_args = (
+                    pos[row_start:row_end],
+                    pos[col_start:col_end],
+                    q[row_start:row_end],
+                    q[col_start:col_end],
+                    mu[row_start:row_end],
+                    mu[col_start:col_end],
+                    Q[row_start:row_end],
+                    Q[col_start:col_end],
+                )
+                if torch.jit.is_scripting():
+                    pair = self._multipole_pair_energy(*pair_args)
+                else:
+                    use_custom = (
+                        torch.is_grad_enabled()
+                        and not torch.jit.is_tracing()
+                        and not _is_dynamo_compiling()
+                        and any(argument.requires_grad for argument in pair_args)
+                    )
+                    if use_custom:
+                        pair = self._custom_multipole_pair_energy(
+                            pos[row_start:row_end],
+                            pos[col_start:col_end],
+                            q[row_start:row_end],
+                            q[col_start:col_end],
+                            mu[row_start:row_end],
+                            mu[col_start:col_end],
+                            Q[row_start:row_end],
+                            Q[col_start:col_end],
+                        )
+                    else:
+                        pair = self._multipole_pair_energy(*pair_args)
+                col_ids = torch.arange(col_start, col_end, device=pos.device)
+                same_graph = batch[row_start:row_end].unsqueeze(1) == batch[
+                    col_start:col_end
+                ].unsqueeze(0)
+                different_atom = row_ids.unsqueeze(1) != col_ids.unsqueeze(0)
+                pair = pair * (same_graph & different_atom).unsqueeze(-1).to(dtype=pair.dtype)
+                row_pair_energy = row_pair_energy + pair.sum(dim=1)
+            atom_energy.append(0.5 * row_pair_energy.sum(dim=-1, keepdim=True))
+        return torch.cat(atom_energy, dim=0)
 
 
 class LatentNonperiodicCoulomb(nn.Module):
