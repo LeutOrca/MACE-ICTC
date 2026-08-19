@@ -923,7 +923,7 @@ class _SqrtFirstMomentQuad(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tri: torch.Tensor, eig_floor: float, eig_ceil: float = 1.0e4) -> torch.Tensor:
         eps = float(eig_floor)
-        ceil = float(eig_ceil)
+        ceil = max(float(eig_ceil), eps)
         # Empty batch: keep the [B] shape and a valid grad path (eigh on a 0-batch is fine, but
         # short-circuit to avoid relying on backend behaviour for B=0).
         if tri.shape[0] == 0:
@@ -939,11 +939,18 @@ class _SqrtFirstMomentQuad(torch.autograd.Function):
         evals, evecs = torch.linalg.eigh(tri)                  # [B,k], [B,k,k]
         smooth = 0.5 * (evals + torch.sqrt(evals.square() + eps * eps))
         g = smooth.clamp_min(eps)
-        # smooth spectral CEILING (mirrors the eps floor): gc = ceil*g/(ceil+g) == g for g<<ceil
-        # (physical region ~O(omega^2), accuracy-neutral) and saturates -> ceil for g>>ceil. A
-        # runaway learned coupling driving Ritz values huge then gets fprime->0 (no push) and a
-        # finite sqrt(C), so grad-clip recovers instead of cascading (polarization-catastrophe guard).
-        gc = (ceil * g) / (ceil + g)
+        # Smooth spectral CEILING (mirrors the eps floor).  A first-order rational cap such as
+        # ``ceil*g/(ceil+g)`` biases every normal eigenvalue by O(g/ceil), which is large enough
+        # to break the dense-vs-basis oracle even when the spectrum is safely physical.  Use a
+        # fourth-order soft cap instead: ``gc = g / (1 + (g/ceil)^4)^(1/4)`` is indistinguishable
+        # from g in the physical region (~O(omega^2)), yet still saturates to ceil for a runaway
+        # Ritz value.  The log-domain form keeps the guard finite when g/ceil is very large.
+        cap_power = 4.0
+        ratio = (g / ceil).clamp_min(torch.finfo(g.dtype).tiny)
+        log_cap = torch.logaddexp(
+            torch.zeros_like(ratio), cap_power * torch.log(ratio)
+        )
+        gc = g * torch.exp(-log_cap / cap_power)
         f = gc.sqrt()                       # [B,k] = f(lambda)
         a = evecs[:, 0, :]                                     # [B,k] first row U[0,:]
         # smooth'(lambda) = 0.5 (1 + lambda / sqrt(lambda^2 + eps^2)); g'(lambda) = smooth' where
@@ -951,7 +958,8 @@ class _SqrtFirstMomentQuad(torch.autograd.Function):
         # g'(lambda) / (2 f(lambda)); f >= sqrt(eps) > 0 so the division is safe.
         smooth_grad = 0.5 * (1.0 + evals / torch.sqrt(evals.square() + eps * eps))
         gprime = torch.where(smooth > eps, smooth_grad, torch.zeros_like(smooth_grad))
-        gc_grad = (ceil * ceil) / ((ceil + g) * (ceil + g))    # dgc/dg = ceil^2/(ceil+g)^2 -> 0 for g>>ceil
+        # dgc/dg = (1 + (g/ceil)^4)^(-5/4), evaluated in the same log domain as gc.
+        gc_grad = torch.exp(-(1.0 + 1.0 / cap_power) * log_cap)
         fprime = (gc_grad * gprime) / (2.0 * f)                            # [B,k] = f'(lambda)
         ctx.eps = eps
         ctx.save_for_backward(evals, evecs, f, fprime, a)

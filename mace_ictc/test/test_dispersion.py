@@ -301,6 +301,66 @@ def test_many_body_dispersion_slq_basis_matches_dense_oracle():
     assert torch.allclose(g_dense, g_slq, atol=2e-7, rtol=2e-7), "basis SLQ force gradient != dense MBD"
 
 
+def test_many_body_dispersion_slq_sqrt_quadrature_has_no_physical_ceiling_bias():
+    """The high-eigenvalue safety ceiling must be invisible on a normal MBD spectrum."""
+    dtype = torch.float64
+    slq = ManyBodyDispersionSLQ(feature_dim=2, eig_floor=1.0e-6, eig_ceil=1.0e4).to(dtype)
+    eigenvalues = torch.tensor([0.48, 0.59, 0.63, 0.67], dtype=dtype)
+    tri = torch.diag_embed(eigenvalues.view(-1, 1))
+
+    estimated = slq._sqrt_first_moment(tri).sum()
+    expected = eigenvalues.sqrt().sum()
+
+    assert torch.allclose(estimated, expected, atol=1.0e-10, rtol=1.0e-10), (
+        "SLQ square-root quadrature changes the physical spectrum: "
+        f"estimated={estimated.item():.12e}, expected={expected.item():.12e}"
+    )
+
+
+def test_many_body_dispersion_slq_edge_sparse_matvec_matches_dense_operator():
+    """The matrix-free edge operator must implement the same symmetric C as the dense path."""
+    dtype = torch.float64
+    slq = ManyBodyDispersionSLQ(feature_dim=2).to(dtype)
+    omega = torch.tensor([0.8, 1.1, 1.4], dtype=dtype)
+    li = torch.tensor([1, 2, 2], dtype=torch.long)
+    lj = torch.tensor([0, 0, 1], dtype=torch.long)
+    blocks = torch.tensor(
+        [
+            [[0.10, 0.02, -0.01], [0.00, 0.07, 0.03], [0.04, -0.02, 0.05]],
+            [[-0.03, 0.01, 0.02], [0.05, 0.06, -0.02], [0.00, 0.04, 0.08]],
+            [[0.02, -0.04, 0.01], [0.03, 0.01, 0.05], [-0.02, 0.00, 0.09]],
+        ],
+        dtype=dtype,
+    )
+    matvec = slq._build_edge_sparse_matvec(
+        omega_local=omega,
+        li=li,
+        lj=lj,
+        blocks=blocks,
+    )
+
+    dense = torch.diag(omega.repeat_interleave(3).square())
+    for block, row, col in zip(blocks, li.tolist(), lj.tolist()):
+        dense[3 * row : 3 * row + 3, 3 * col : 3 * col + 3] += block
+        dense[3 * col : 3 * col + 3, 3 * row : 3 * row + 3] += block.transpose(-1, -2)
+    vectors = torch.arange(45, dtype=dtype).reshape(5, 3, 3) / 7.0
+
+    expected = vectors.reshape(5, -1) @ dense.transpose(0, 1)
+    actual = matvec(vectors).reshape(5, -1)
+    assert torch.allclose(actual, expected, atol=1.0e-13, rtol=1.0e-13)
+
+
+def test_many_body_dispersion_slq_sqrt_ceiling_remains_finite_for_runaway_ritz_values():
+    dtype = torch.float64
+    slq = ManyBodyDispersionSLQ(feature_dim=2, eig_floor=1.0e-6, eig_ceil=1.0e4).to(dtype)
+    tri = torch.diag_embed(torch.tensor([1.0e20, 1.0e20], dtype=dtype).view(1, -1))
+
+    estimated = slq._sqrt_first_moment(tri)
+
+    assert torch.isfinite(estimated).all()
+    assert estimated.max() <= torch.sqrt(torch.tensor(1.0e4, dtype=dtype)) * (1.0 + 1.0e-12)
+
+
 def test_many_body_dispersion_slq_operator_backend_contract():
     dtype = torch.float64
     c = 3
