@@ -505,6 +505,34 @@ checkpoint 会把 long-range 超参数写进 `model_hyperparameters`，所以
 原生 MACE 转换不会给已经训练好的 MACE checkpoint 自动加 long-range module；需要这个修正时，应在
 MACE-ICTC 里用 `--long-range-mode reciprocal-spectral-v1` 训练或 fine-tune。
 
+### 7.1 电荷与边界契约
+
+`total_charge` 是 graph-level 标量，不是 per-atom label。规范的 processed H5 在
+`sample_i/total_charge` 中保存它；预处理读取与 energy 行对齐的 `total_charge_<prefix>.h5`，
+如果文件不存在就写入 0。collate 会提供每个 graph 一个值。模型 forward 省略它时表示中性图；
+提供一个标量时会广播到每个 graph；批量输入也可以直接提供每图一个值。
+
+默认情况下，以及显式提供 `total_charge` 时，物理 monopole channel 逐图执行投影：
+
+```text
+q'_i = q_i - mean_graph(q) + Q_total / N_graph。
+```
+
+额外的 latent source channel 不会被赋予物理电荷。`--total-charge-conditioning` 是独立选项：它把
+规范的 `Q_total` 加入 local backbone feature，并不负责开启或关闭物理 source 投影。只有在没有提供
+total charge 时，`--no-long-range-neutralize` 才能显式关闭 periodic source 的 neutralization；nonperiodic
+direct path 仍执行投影。请保持 charge
+文件、原子顺序和 energy 行严格对齐；图电荷错位会同时改变（开启 conditioning 时的）backbone 与静电能。
+
+`--long-range-boundary nonperiodic` 使用真空 direct Coulomb（`--long-range-max-multipole-l` 非零时也
+包括 direct Cartesian multipole），不把分子嵌入人造周期盒。该 kernel 是有限 cutoff：配置的 model
+cutoff 处 C2 switch 为零，因此不是无限范围的 `1/r` 求和。pair block 使用内部默认
+`pair_chunk_size=256`，并在反向时重算 block；峰值 pair-tensor/activation 内存为
+`O(pair_chunk_size²)`，但总计算量仍为 `O(N²)`。这避免 force training 保存 `N×N×3` 激活；若物理边界
+允许，超大体系应改用 periodic/slab reciprocal 或 mesh 路径。nonperiodic direct 项留在导出 core 内，
+不会发射打包的 `reciprocal_source`，所以不能期待外部 C++ reciprocal solver 替它计算；部署前应单独
+比较 eager 与 TorchScript/AOTI core 的 energy/force。
+
 ## 8. 原生 MACE 模型转换
 
 用原生 `mace-torch` 训练好模型后，走这个转换路径。输入必须是 torch 保存的
@@ -937,6 +965,18 @@ python -m mace_ictc.cli.train ... \
 | `--dispersion-slq-num-probes` | `8` | Tr[√C] 的 Hutchinson 探针数 |
 | `--dispersion-slq-lanczos-steps` | `16` | 每探针的 Lanczos 步数 |
 
+`--dispersion-switch-start` 只控制 `pairwise-c6` 的径向能量。默认值 `0` 表示关闭 switching，保留
+历史 hard-cutoff edge 行为。设为正数时必须严格小于 `--dispersion-cutoff`；pair energy 乘以 quintic
+C2 权重
+
+```text
+1 - 10 x³ + 15 x⁴ - 6 x⁵，x = clamp((r - switch_start)/(cutoff - switch_start), 0, 1)，
+```
+
+因此在 `switch_start` 之前为 1、cutoff 处为 0，并且两端的一阶/二阶径向导数都为 0。这个 switch
+不会作用于 MBD/SLQ coupled-dipole operator；MBD 使用自身的 rsSCS damping 与 dispersion neighbor
+cutoff。`--dispersion-cutoff 0` 会复用调用方提供的 model edge list，适用于已经裁剪好的显式 edge 契约。
+
 checkpoint 把所有长程超参存在 `model_hyperparameters` 里，导出时重建完全相同的结构。
 
 ### 12.3 导出
@@ -1028,6 +1068,17 @@ run 1000
   随机 Tr[√C] 估计器不同（非逐位一致；各向同性/各向异性都如此）。
 - `pair_style mff/torch/kk` 是 Kokkos/GPU 变体，语法相同。
 
+需要明确的部署边界：
+
+- 稠密 `mbd` 只是 correctness oracle。AOTI export 会拒绝稠密 `torch.linalg.eigh` 路径；可部署时用
+  matrix-free 的 `mbd-slq`，由 C++ solver 计算。
+- Pairwise-C6 energy 留在编译 core 内。MBD/SLQ 与 reciprocal electrostatics 可以发射逐原子 source、
+  再把能量延后给 C++；nonperiodic direct-Coulomb 不发射该 source，而是在 core 内保留有限 cutoff 的
+  真空能量。
+- static-N AOTI core 必须覆盖每个 MPI rank 的 local atoms 加 ghosts。`dispersion` neighbor-list 关键字和
+  cutoff 要与训练/部署 metadata 一致；`edge_sparse` 还要满足上面的 single-image 盒高约束。正式长 MD
+  前，先在一个小的 nonperiodic 与 periodic case 上比较 eager 和已加载 core 的 energy/force。
+
 ### 12.5 开销与如何选择
 
 各向异性 vs 各向同性 MBD——512 原子，ch128，lmax2，`edge_sparse`，cutoff 8（RTX 4090）：
@@ -1074,6 +1125,26 @@ warm-start 的 backbone，同时还要可训练。每种 head 都内置温和起
 - **MBD** 是在*学习到的*极化率上做耦合偶极求解，所以训练早期耦合矩阵 `C` 可能漂向极化灾变边缘。两个数值
   护栏内置且常开：**detached 谱再缩放**让 `C` 每一步都严格正定（`Tr[√C]` 估计器永远不会看到非 PD 算子，
   谱本身不会产生硬 NaN），各向异性 l=2 readout 用**光滑范数**让二阶（force-loss）梯度在初始化时保持有限。
+
+**raw PD-spectrum validation 必须单独做。** detached rescaling 以及 SLQ Ritz value 的 smooth
+floor/ceiling 是数值护栏；guard 后能得到有限能量，并不证明*未缩放*的 coupled-oscillator matrix
+是物理的。对一个小型代表性 graph，使用同一组 `omega`、`alpha`、damping、edge orientation 和
+coupling scale 重建未加 guard 的对称算子，再在任何 guard/clamp 之前检查：
+
+```python
+C = torch.stack([matvec(torch.eye(3 * n, dtype=torch.float64)[j])
+                 for j in range(3 * n)], dim=1)
+raw_eigs = torch.linalg.eigvalsh(0.5 * (C + C.T))
+assert raw_eigs.min() > 0
+```
+
+dense-oracle/SLQ 测试采用同类审计（见
+`mace_ictc/test/test_mbd.py::test_slq_trace_sqrt_matches_dense`）。生产 `mbd-slq` 使用确定性探针的
+随机 trace/quadrature 近似，精度/方差由 `--dispersion-slq-num-probes` 与
+`--dispersion-slq-lanczos-steps` 控制；不应期待与 dense `mbd` 按位相同。`mbd` 仍是 O(N³) 稠密
+参考实现，不是 AOTI 部署模式。训练期间 `mace_ictc.cli.train_mbd_monitor` 会报告 `rho_M_max` 与
+`pd_guard_triggered`；它们是 guard 指标，不是 raw eigenvalue。出现 guard trigger 时应做小图 raw
+谱审计，而不是简单调高 ceiling。
 
 **配方**（都从 `backbone.pth` = 一个不带长程、已训好的 MACE-ICTC checkpoint，或转换自 MACE 的 checkpoint 出发）：
 
@@ -1169,8 +1240,11 @@ python -m pytest mace_ictc/test/test_export_aoti_core.py -q
 MACE converter 验证：
 
 ```bash
-python -m mace_ictc.test.test_mace_converter
+python -m pytest mace_ictc/test/test_mace_converter.py -q
 ```
+
+converter parity 模块是可选的：未安装 `mace-torch` 时，pytest 会显式 skip，而不是中止 collection。
+请在明确提供兼容 `mace` 包的环境中运行；这个 skip 不能当作 converter parity 已经通过。
 
 cuEq product 测试：
 
@@ -1186,6 +1260,8 @@ cuEq 和 make_fx 测试需要 CUDA 环境。
 - float64 bridge-U conversion 应该接近机器精度。
 - float32 cuEq 路径按 float32 容差判断。
 - AOTI 和 make_fx 路径必须和 eager 输出做 compile/load 后数值比较。
+- MBD 除了 dense-vs-SLQ energy/force 对比，还必须执行第 12.6 节的 raw `C` eigenspectrum 检查；
+  仅凭 guard 后的有限输出不足以证明物理正定。
 
 ## 15. 常见坑
 

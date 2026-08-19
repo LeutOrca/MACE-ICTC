@@ -511,6 +511,40 @@ same architecture. Native MACE conversion does not add a long-range module to an
 MACE checkpoint; train or fine-tune in MACE-ICTC with `--long-range-mode reciprocal-spectral-v1` when
 this correction is needed.
 
+### 7.1 Charge and boundary contract
+
+`total_charge` is a graph-level scalar, not a per-atom label. The canonical processed-H5 contract
+stores it as `sample_i/total_charge`; preprocessing reads the aligned `total_charge_<prefix>.h5`
+file and writes zero when that file is absent. Collation supplies one value per graph. At model
+forward, an omitted value means a neutral graph, while one supplied scalar is broadcast to every
+graph; batched inputs may also provide one value per graph.
+
+By default, and whenever `total_charge` is supplied, the physical monopole channel uses the per-graph
+projection
+
+```text
+q'_i = q_i - mean_graph(q) + Q_total / N_graph.
+```
+
+Auxiliary latent source channels are not assigned a physical charge. `--total-charge-conditioning`
+is a separate option: it adds the canonical `Q_total` to the local backbone features. It does not
+turn the physical-source projection on or off. `--no-long-range-neutralize` is the explicit opt-out for
+a periodic source when no total charge is supplied; the nonperiodic direct path still enforces the
+projection. Keep the charge file, atom ordering, and energy rows
+aligned; a mislabeled graph charge changes both the learned backbone (when conditioning is enabled)
+and the electrostatic energy.
+
+`--long-range-boundary nonperiodic` uses vacuum direct Coulomb (including direct Cartesian
+multipoles when `--long-range-max-multipole-l` is nonzero), with no artificial periodic box. The
+kernel is finite-range: its C2 switch is zero at the configured model cutoff, so this is not an
+infinite-range `1/r` sum. Pair blocks use an internal default `pair_chunk_size=256` and a
+recompute-on-backward path; peak pair-tensor/activation memory is `O(pair_chunk_size²)` while the
+work remains `O(N²)`. This protects force training from an `N×N×3` activation, but large systems
+should use a periodic/slab reciprocal or mesh path when that boundary is physically appropriate.
+The nonperiodic direct term stays in the exported core and emits no packed `reciprocal_source`; do
+not expect the external C++ reciprocal solver to supply it. Validate eager versus the selected
+TorchScript/AOTI core before using it in a deployment workflow.
+
 ## 8. Native MACE Conversion
 
 Use this path after training a model with native `mace-torch`. The input must be a torch-saved
@@ -962,6 +996,19 @@ Key dispersion/MBD flags:
 | `--dispersion-slq-num-probes` | `8` | Hutchinson probes for Tr[√C] |
 | `--dispersion-slq-lanczos-steps` | `16` | Lanczos steps per probe |
 
+`--dispersion-switch-start` controls only the `pairwise-c6` radial energy. Its default `0` disables
+switching and preserves the historical hard-cutoff edge behavior. When it is positive, it must be
+strictly smaller than `--dispersion-cutoff`; the pair energy is multiplied by the quintic C2 weight
+
+```text
+1 - 10 x³ + 15 x⁴ - 6 x⁵,  x = clamp((r - switch_start)/(cutoff - switch_start), 0, 1),
+```
+
+so it is one below `switch_start`, zero at the cutoff, and has zero first and second radial
+derivatives at both endpoints. The switch is not applied to the MBD/SLQ coupled-dipole operator;
+MBD uses its own rsSCS damping and the dispersion neighbor cutoff. `--dispersion-cutoff 0` reuses
+the supplied model edge list and is intended for an already-cut, explicit edge contract.
+
 The checkpoint stores every long-range hyperparameter in `model_hyperparameters`, so export rebuilds
 the identical architecture.
 
@@ -1062,6 +1109,18 @@ Matching rules and constraints:
   isotropic and anisotropic).
 - `pair_style mff/torch/kk` is the Kokkos/GPU variant; same grammar.
 
+Deployment boundaries to keep explicit:
+
+- Dense `mbd` is a correctness oracle only. AOTI export rejects the dense `torch.linalg.eigh` path;
+  use `mbd-slq` for a deployable matrix-free source and let the C++ solver evaluate it.
+- Pairwise-C6 energy remains in the compiled core. MBD/SLQ and reciprocal electrostatics may emit
+  per-atom sources and defer their energy to C++; a nonperiodic direct-Coulomb model emits no such
+  source and keeps its finite-cutoff vacuum energy in the core.
+- A static-N AOTI core must be sized for local atoms plus ghosts. The `dispersion` neighbor-list
+  keyword and cutoff must match the training/deploy metadata, while `edge_sparse` additionally
+  requires the single-image box constraint above. Compare eager and loaded-core energy/forces on a
+  small nonperiodic and periodic case before a long MD run.
+
 ### 12.5 Cost and how to choose
 
 Anisotropic vs isotropic MBD — 512 atoms, ch128, lmax2, `edge_sparse`, cutoff 8 (RTX 4090):
@@ -1120,6 +1179,28 @@ head has a built-in gentle start:
   `Tr[√C]` estimator never sees a non-PD operator, so there is no hard NaN from the spectrum), and the
   anisotropic l=2 readout uses a **smooth norm** so the second-order (force-loss) gradient stays finite
   at initialization.
+
+**Raw PD-spectrum validation is a separate check.** The detached rescaling and the smooth floor/ceiling
+on the SLQ Ritz values are numerical safeguards; a finite guarded energy is not evidence that the
+*unscaled* coupled-oscillator matrix is physical. For a small representative graph, reconstruct the
+raw symmetric operator with the same `omega`, `alpha`, damping, edge orientation, and coupling scale,
+then check its spectrum before any guard or clamp:
+
+```python
+C = torch.stack([matvec(torch.eye(3 * n, dtype=torch.float64)[j])
+                 for j in range(3 * n)], dim=1)
+raw_eigs = torch.linalg.eigvalsh(0.5 * (C + C.T))
+assert raw_eigs.min() > 0
+```
+
+The dense-oracle/SLQ tests use this style of audit (see
+`mace_ictc/test/test_mbd.py::test_slq_trace_sqrt_matches_dense`). The production `mbd-slq` mode is a
+deterministic-probe stochastic trace/quadrature approximation controlled by
+`--dispersion-slq-num-probes` and `--dispersion-slq-lanczos-steps`; it is not expected to be bitwise
+equal to dense `mbd`. `mbd` remains an O(N³) dense reference and is not an AOTI deployment mode.
+During training, `mace_ictc.cli.train_mbd_monitor` reports `rho_M_max` and
+`pd_guard_triggered`; these are guard indicators, not raw eigenvalues. Treat any guard trigger as a
+reason to run the small-graph raw-spectrum audit rather than masking it with a larger ceiling.
 
 **Recipes** (all start from `backbone.pth` = a trained MACE-ICTC checkpoint with NO long-range, or a
 converted MACE checkpoint):
@@ -1220,8 +1301,12 @@ python -m pytest mace_ictc/test/test_export_aoti_core.py -q
 MACE converter validation:
 
 ```bash
-python -m mace_ictc.test.test_mace_converter
+python -m pytest mace_ictc/test/test_mace_converter.py -q
 ```
+
+The converter parity module is optional: when `mace-torch` is not installed, pytest reports an
+explicit skip instead of aborting collection. Run it in an environment that intentionally provides
+the compatible `mace` package; do not treat the skip as converter parity evidence.
 
 cuEq product tests:
 
@@ -1237,6 +1322,8 @@ Expected parity levels depend on dtype and backend:
 - Float64 bridge-U conversion should reach near machine precision for energy/forces.
 - Float32 cuEq paths should be judged with float32 tolerances.
 - AOTI and make_fx paths must be compared against eager outputs after compile/load.
+- For MBD, pair the dense-vs-SLQ energy/force comparison with the raw `C` eigenspectrum check in
+  Section 12.6; a guarded finite output alone is insufficient.
 
 ## 15. Common Pitfalls
 
