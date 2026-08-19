@@ -12,9 +12,14 @@ from __future__ import annotations
 import itertools
 
 import numpy as np
+import pytest
 import torch
 from e3nn import o3
 
+mace = pytest.importorskip(
+    "mace",
+    reason="converter parity tests require the optional mace-torch package",
+)
 from mace.modules import ScaleShiftMACE, interaction_classes, gate_dict
 
 from mace_ictc.models.pure_cartesian_ictd_fix import PureCartesianICTDFix
