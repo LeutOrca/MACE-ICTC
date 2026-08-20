@@ -56,6 +56,7 @@ def test_explicit_water_preprocessing_writes_charge_provenance_and_manifest(tmp_
     ) == 0
 
     manifest = json.loads((output / "manifest.json").read_text())
+    validation = json.loads((output / "validation.json").read_text())
     assert manifest["contains_explicit_water"] is True
     assert manifest["boundary"] == "periodic"
     assert manifest["theory_id"] == "revPBE0-D3"
@@ -66,6 +67,13 @@ def test_explicit_water_preprocessing_writes_charge_provenance_and_manifest(tmp_
     assert sorted(sum(manifest["source_indices"].values(), [])) == [0, 1, 2]
     assert manifest["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert manifest["processed_data_dir"] == str(output.resolve())
+    assert validation["pass"] is True
+    assert validation["total_structures"] == 3
+    assert validation["source_indices_unique"] is True
+    assert validation["max_abs_total_charge_e"] == 0.0
+    assert set(validation["output_sha256"]) == {
+        "processed_test.h5", "processed_train.h5", "processed_val.h5"
+    }
 
     for split in ("train", "val", "test"):
         with h5py.File(output / f"processed_{split}.h5", "r") as handle:
