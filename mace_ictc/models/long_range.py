@@ -1868,7 +1868,12 @@ class LatentReciprocalLongRange(nn.Module):
             self.exports_reciprocal_source = True
             final_linear = self.source_head.net[-1]
             if isinstance(final_linear, nn.Linear):
-                nn.init.zeros_(final_linear.weight)
+                # The mesh energy is quadratic in the emitted source.  An exactly
+                # zero source is therefore a zero-gradient fixed point for neutral
+                # graphs.  Keep the default random direction but shrink it so a
+                # warm-started head is gentle and can still learn immediately.
+                with torch.no_grad():
+                    final_linear.weight.mul_(0.1)
                 nn.init.zeros_(final_linear.bias)
             self.energy_scale = None
         else:

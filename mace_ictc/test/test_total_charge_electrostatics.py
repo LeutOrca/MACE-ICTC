@@ -232,3 +232,43 @@ def test_periodic_and_slab_mesh_accept_net_charge_with_finite_gradients():
         grad = torch.autograd.grad(energy.sum(), pos)[0]
         assert torch.isfinite(energy).all()
         assert torch.isfinite(grad).all()
+
+
+def test_neutral_periodic_mesh_source_does_not_start_at_zero_gradient_fixed_point():
+    torch.manual_seed(17)
+    module = LatentReciprocalLongRange(
+        feature_dim=3,
+        hidden_dim=4,
+        source_channels=1,
+        boundary="periodic",
+        reciprocal_backend="mesh_fft",
+        mesh_size=4,
+        assignment="pcs",
+    ).double()
+    features = torch.tensor(
+        [[0.2, -0.1, 0.4], [-0.3, 0.5, 0.1], [0.7, 0.2, -0.4]],
+        dtype=torch.float64,
+    )
+    pos = torch.tensor(
+        [[1.0, 1.0, 1.0], [4.0, 4.0, 4.0], [7.0, 2.0, 6.0]],
+        dtype=torch.float64,
+    )
+    batch = torch.zeros(3, dtype=torch.long)
+    cell = torch.eye(3, dtype=torch.float64).mul(12.0).unsqueeze(0)
+
+    energy, source = module(
+        features,
+        pos,
+        batch,
+        cell,
+        total_charge=torch.tensor([0.0], dtype=torch.float64),
+        return_source=True,
+    )
+    energy.sum().backward()
+
+    torch.testing.assert_close(source.sum(), torch.tensor(0.0, dtype=torch.float64), atol=1e-12, rtol=0.0)
+    assert source.abs().max() > 1.0e-10
+    final_weight_grad = module.source_head.net[-1].weight.grad
+    assert final_weight_grad is not None
+    assert torch.isfinite(final_weight_grad).all()
+    assert final_weight_grad.norm() > 1.0e-12
