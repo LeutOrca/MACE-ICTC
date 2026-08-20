@@ -79,6 +79,37 @@ def _force_comparison(
     }
 
 
+def _rank_force_comparison(
+    reference_force: np.ndarray,
+    full_force: np.ndarray,
+    lower_order_force: np.ndarray,
+) -> dict:
+    full_error = _errors(full_force, reference_force)
+    lower_error = _errors(lower_order_force, reference_force)
+    incremental_force = full_force - lower_order_force
+    return {
+        "with_highest_rank": {
+            "force_mae": full_error["mae"],
+            "force_rmse": full_error["rmse"],
+        },
+        "without_highest_rank": {
+            "force_mae": lower_error["mae"],
+            "force_rmse": lower_error["rmse"],
+        },
+        "incremental": {
+            "force_rms": float(np.sqrt(np.mean(np.square(incremental_force)))),
+            "force_norm": float(np.linalg.norm(incremental_force)),
+            "cosine_with_lower_order_residual": _cosine(
+                incremental_force, reference_force - lower_order_force
+            ),
+        },
+        "ablation_delta": {
+            "force_mae_without_minus_with": lower_error["mae"] - full_error["mae"],
+            "force_rmse_without_minus_with": lower_error["rmse"] - full_error["rmse"],
+        },
+    }
+
+
 def _all_finite(value) -> bool:
     if isinstance(value, dict):
         return all(_all_finite(item) for item in value.values())
@@ -212,45 +243,40 @@ def summarize_electrostatic_response(
         if lower_energy.shape != total_energy.shape or lower_force_all.shape != all_total_force.shape:
             raise ValueError("rank-ablated arrays must match total prediction shapes")
         lower_force = lower_force_all[mask]
-        full_force_error = _errors(total_force, reference_force)
-        lower_force_error = _errors(lower_force, reference_force)
         full_energy_error = _errors(total_energy_per_atom, np.zeros_like(total_energy_per_atom))
         lower_energy_per_atom = (lower_energy - reference_energy) / atom_counts
         lower_energy_error = _errors(lower_energy_per_atom, np.zeros_like(lower_energy_per_atom))
-        incremental_force = total_force - lower_force
         incremental_energy_per_atom = (total_energy - lower_energy) / atom_counts
-        rank_summary = {
+        rank_summary = _rank_force_comparison(reference_force, total_force, lower_force)
+        rank_summary.update({
             "disabled_l": disabled_l,
             "retained_orders": "q" if disabled_l == 1 else "q+mu",
-            "with_highest_rank": {
-                "force_mae": full_force_error["mae"],
-                "force_rmse": full_force_error["rmse"],
+        })
+        rank_summary["with_highest_rank"].update(
+            {
                 "energy_mae_per_atom": full_energy_error["mae"],
                 "energy_rmse_per_atom": full_energy_error["rmse"],
-            },
-            "without_highest_rank": {
-                "force_mae": lower_force_error["mae"],
-                "force_rmse": lower_force_error["rmse"],
+            }
+        )
+        rank_summary["without_highest_rank"].update(
+            {
                 "energy_mae_per_atom": lower_energy_error["mae"],
                 "energy_rmse_per_atom": lower_energy_error["rmse"],
-            },
-            "incremental": {
+            }
+        )
+        rank_summary["incremental"].update(
+            {
                 "energy_per_atom": _stats(incremental_energy_per_atom),
-                "force_rms": float(np.sqrt(np.mean(np.square(incremental_force)))),
-                "force_norm": float(np.linalg.norm(incremental_force)),
-                "cosine_with_lower_order_residual": _cosine(
-                    incremental_force, reference_force - lower_force
-                ),
-            },
-            "ablation_delta": {
-                "force_mae_without_minus_with": lower_force_error["mae"] - full_force_error["mae"],
-                "force_rmse_without_minus_with": lower_force_error["rmse"] - full_force_error["rmse"],
+            }
+        )
+        rank_summary["ablation_delta"].update(
+            {
                 "energy_mae_per_atom_without_minus_with": lower_energy_error["mae"] - full_energy_error["mae"],
                 "energy_rmse_per_atom_without_minus_with": lower_energy_error["rmse"] - full_energy_error["rmse"],
-            },
-        }
+            }
+        )
         if not mask.all():
-            rank_summary["all_atom_force_response"] = _force_comparison(
+            rank_summary["all_atom_force_response"] = _rank_force_comparison(
                 all_reference_force, all_total_force, lower_force_all
             )
         summary["rank_ablation"] = rank_summary

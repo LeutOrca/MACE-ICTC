@@ -20,7 +20,7 @@ def _write_sample(group: h5py.Group, *, force_mask=None) -> None:
     group.create_dataset("edge_shifts", data=np.empty((0, 3), dtype=np.float64))
     group.create_dataset("cell", data=np.eye(3, dtype=np.float64) * 10.0)
     if force_mask is not None:
-        group.create_dataset("force_mask", data=np.asarray(force_mask, dtype=np.bool_))
+        group.create_dataset("force_mask", data=np.asarray(force_mask))
 
 
 def test_h5_force_mask_round_trip_and_missing_default(tmp_path):
@@ -46,6 +46,17 @@ def test_h5_force_mask_rejects_wrong_atom_count(tmp_path):
 
     dataset = H5Dataset("train", file_path=path)
     with pytest.raises(ValueError, match="force_mask length"):
+        dataset[0]
+
+
+@pytest.mark.parametrize("invalid_mask", ([True, 2], [True, np.nan]))
+def test_h5_force_mask_rejects_values_other_than_zero_or_one(tmp_path, invalid_mask):
+    path = tmp_path / "processed_train.h5"
+    with h5py.File(path, "w") as handle:
+        _write_sample(handle.create_group("sample_0"), force_mask=invalid_mask)
+
+    dataset = H5Dataset("train", file_path=path)
+    with pytest.raises(ValueError, match="force_mask values"):
         dataset[0]
 
 

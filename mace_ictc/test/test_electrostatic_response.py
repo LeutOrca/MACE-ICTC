@@ -147,6 +147,7 @@ def test_response_summary_reports_highest_rank_ablation():
         rank_ablated_energy=np.asarray([0.0]),
         rank_ablated_force=lower_force,
         rank_ablation_l=2,
+        force_mask=np.asarray([True, False]),
     )
 
     rank = summary["rank_ablation"]
@@ -154,6 +155,12 @@ def test_response_summary_reports_highest_rank_ablation():
     assert rank["retained_orders"] == "q+mu"
     assert rank["ablation_delta"]["force_rmse_without_minus_with"] > 0.0
     np.testing.assert_allclose(rank["incremental"]["cosine_with_lower_order_residual"], 1.0)
+    assert set(rank["all_atom_force_response"]) == {
+        "with_highest_rank",
+        "without_highest_rank",
+        "incremental",
+        "ablation_delta",
+    }
     assert summary["finite"] is True
 
 

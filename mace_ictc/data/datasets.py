@@ -527,13 +527,15 @@ class H5Dataset(Dataset):
         }
         num_atoms = int(out['pos'].shape[0])
         if 'force_mask' in g:
-            force_mask = torch.from_numpy(np.asarray(g['force_mask'][:])).to(dtype=torch.bool)
-            if force_mask.ndim != 1 or force_mask.numel() != num_atoms:
+            force_mask_array = np.asarray(g['force_mask'][:])
+            if force_mask_array.ndim != 1 or force_mask_array.size != num_atoms:
                 raise ValueError(
                     f"force_mask length/shape for sample_{idx} must be [{num_atoms}], "
-                    f"got {tuple(force_mask.shape)}"
+                    f"got {tuple(force_mask_array.shape)}"
                 )
-            out['force_mask'] = force_mask
+            if not np.isin(force_mask_array, (0, 1)).all():
+                raise ValueError(f"force_mask values for sample_{idx} must be boolean or 0/1")
+            out['force_mask'] = torch.from_numpy(force_mask_array.astype(np.bool_))
         else:
             out['force_mask'] = torch.ones(num_atoms, dtype=torch.bool)
         for canonical, aliases, dtype in (
