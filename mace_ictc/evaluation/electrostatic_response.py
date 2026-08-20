@@ -44,6 +44,35 @@ def _cosine(first: np.ndarray, second: np.ndarray) -> float:
     return float(np.dot(first.reshape(-1), second.reshape(-1)) / denominator)
 
 
+def decode_reciprocal_source(
+    packed,
+    *,
+    source_channels: int,
+    max_multipole_l: int,
+) -> dict[str, np.ndarray]:
+    """Decode the model's channel-major ``[q | mu | Q]`` export layout."""
+    packed = _array(packed, name="packed reciprocal source")
+    if packed.ndim != 2:
+        raise ValueError("packed reciprocal source must have shape [num_atoms, width]")
+    channels = int(source_channels)
+    order = int(max_multipole_l)
+    if channels < 1 or order not in (0, 1, 2):
+        raise ValueError("source_channels must be positive and max_multipole_l must be 0, 1, or 2")
+    expected_width = channels * (1 + (3 if order >= 1 else 0) + (9 if order >= 2 else 0))
+    if packed.shape[1] != expected_width:
+        raise ValueError(
+            f"packed reciprocal source width is {packed.shape[1]}, expected {expected_width}"
+        )
+    offset = channels
+    result = {"monopole": packed[:, :offset]}
+    if order >= 1:
+        result["dipole"] = packed[:, offset : offset + 3 * channels].reshape(-1, channels, 3)
+        offset += 3 * channels
+    if order >= 2:
+        result["quadrupole"] = packed[:, offset:].reshape(-1, channels, 3, 3)
+    return result
+
+
 def summarize_electrostatic_response(
     *,
     reference_energy,
