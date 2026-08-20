@@ -28,6 +28,18 @@ from mace_ictc.evaluation.electrostatic_response import (
 from mace_ictc.interfaces.lammps_mliap import LAMMPS_MLIAP_MFF
 
 
+_MATCHED_BASE_KEYS = (
+    "reference_energy",
+    "reference_force",
+    "total_energy",
+    "total_force",
+    "backbone_energy",
+    "backbone_force",
+    "atom_counts",
+    "force_mask",
+)
+
+
 def _named_path(value: str) -> tuple[str, Path]:
     if "=" not in value:
         raise argparse.ArgumentTypeError("checkpoint must use NAME=/absolute/path")
@@ -95,6 +107,14 @@ def _cat(values: list[torch.Tensor]) -> np.ndarray:
     return torch.cat([value.detach().cpu() for value in values], dim=0).numpy()
 
 
+def _append_matched_batch(accumulated: dict, matched: dict) -> None:
+    for key in _MATCHED_BASE_KEYS:
+        accumulated[key].append(matched[key])
+    for key in ("rank_ablated_energy", "rank_ablated_force"):
+        if key in matched:
+            accumulated.setdefault(key, []).append(matched[key])
+
+
 def _resolve_group_ids(manifest: dict, *, split: str, structures: int) -> tuple[np.ndarray, str]:
     for key, basis in (
         ("environment_group_ids", "environment_group_id"),
@@ -160,19 +180,7 @@ def _evaluate_checkpoint(
     model, atomic_energy_keys, atomic_energy_values, checkpoint = _load_model(
         checkpoint_path, device
     )
-    accumulated: dict[str, list[torch.Tensor]] = {
-        key: []
-        for key in (
-            "reference_energy",
-            "reference_force",
-            "total_energy",
-            "total_force",
-            "backbone_energy",
-            "backbone_force",
-            "atom_counts",
-            "force_mask",
-        )
-    }
+    accumulated: dict[str, list[torch.Tensor]] = {key: [] for key in _MATCHED_BASE_KEYS}
     source_monopole: list[np.ndarray] = []
     source_dipole: list[np.ndarray] = []
     source_quadrupole: list[np.ndarray] = []
@@ -189,11 +197,7 @@ def _evaluate_checkpoint(
             atomic_energy_values=atomic_energy_values,
             device=device,
         )
-        for key in accumulated:
-            accumulated[key].append(matched[key])
-        for key in ("rank_ablated_energy", "rank_ablated_force"):
-            if key in matched:
-                accumulated.setdefault(key, []).append(matched[key])
+        _append_matched_batch(accumulated, matched)
 
         source = extract_reciprocal_source(model, batch, device=device)
         if source is not None:

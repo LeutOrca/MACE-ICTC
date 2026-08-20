@@ -66,6 +66,22 @@ def test_per_graph_force_delta_uses_only_selected_atoms():
     np.testing.assert_array_equal(retained, [0, 1])
 
 
+def test_rank_ablated_batches_are_accumulated_once():
+    module = _load_evaluator_module()
+    accumulated = {key: [] for key in module._MATCHED_BASE_KEYS}
+    batch = {
+        key: np.asarray([1.0])
+        for key in (*module._MATCHED_BASE_KEYS, "rank_ablated_energy", "rank_ablated_force")
+    }
+
+    module._append_matched_batch(accumulated, batch)
+    module._append_matched_batch(accumulated, batch)
+
+    assert len(accumulated["reference_energy"]) == 2
+    assert len(accumulated["rank_ablated_energy"]) == 2
+    assert len(accumulated["rank_ablated_force"]) == 2
+
+
 def test_fixed_composition_atomic_reference_uses_recorded_minimum_norm_fit(tmp_path):
     path = tmp_path / "processed_train.h5"
     with h5py.File(path, "w") as handle:
