@@ -110,6 +110,12 @@ def load_calculator(
     disp_cutoff = float(
         checkpoint.get("dispersion_cutoff", metadata.get("dispersion_cutoff", 8.0))
     )
+    disp_switch_start = float(
+        checkpoint.get(
+            "dispersion_switch_start",
+            metadata.get("dispersion_switch_start", 0.0),
+        )
+    )
     model_args = [
         "--data-dir", str(data_dir),
         "--channels", str(architecture["channels"]),
@@ -128,11 +134,13 @@ def load_calculator(
         model_args += [
             "--long-range-dispersion-mode", "pairwise-c6",
             "--dispersion-cutoff", str(disp_cutoff),
+            "--dispersion-switch-start", str(disp_switch_start),
         ]
     elif model_name in {"isotropic_mbd", "anisotropic_mbd"}:
         model_args += [
             "--long-range-dispersion-mode", "mbd-slq",
             "--dispersion-cutoff", str(disp_cutoff),
+            "--dispersion-switch-start", str(disp_switch_start),
             "--mbd-operator-backend", "edge_sparse",
             "--dispersion-slq-num-probes", "8",
             "--dispersion-slq-lanczos-steps", "16",

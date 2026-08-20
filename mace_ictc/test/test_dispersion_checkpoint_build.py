@@ -147,6 +147,9 @@ def test_remote_force_loader_uses_checkpoint_architecture(
             "save_contraction_order": 3,
             "function_type": "bessel",
             "ictd_fix_product_backend": "ictd-bridge-u",
+            "long_range_dispersion_mode": "pairwise-c6",
+            "dispersion_cutoff": 12.0,
+            "dispersion_switch_start": 2.0,
         },
     }
     checkpoint_path = tmp_path / "l1.pth"
@@ -165,6 +168,7 @@ def test_remote_force_loader_uses_checkpoint_architecture(
             correlation=args.correlation,
             function_type=args.function_type,
             max_radius=args.max_radius,
+            dispersion_switch_start=args.dispersion_switch_start,
         )
         return DummyModel()
 
@@ -182,7 +186,7 @@ def test_remote_force_loader_uses_checkpoint_architecture(
     )
 
     calculator = evaluator.load_calculator(
-        "short_range", checkpoint_path, torch.device("cpu"), data_dir=tmp_path
+        "pairwise_c6", checkpoint_path, torch.device("cpu"), data_dir=tmp_path
     )
 
     assert captured == {
@@ -191,6 +195,7 @@ def test_remote_force_loader_uses_checkpoint_architecture(
         "correlation": 3,
         "function_type": "bessel",
         "max_radius": 5.0,
+        "dispersion_switch_start": 2.0,
     }
     assert calculator["max_radius"] == 5.0
 
