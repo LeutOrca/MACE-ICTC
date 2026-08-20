@@ -142,6 +142,78 @@ def test_model_multipole_gating():
     assert on.long_range_max_multipole_l == 2
 
 
+def test_l1_and_l2_share_identical_initial_backbone_monopole_and_dipole():
+    torch.manual_seed(123)
+    mp1 = _build_model(max_multipole_l=1)
+    torch.manual_seed(123)
+    mp2 = _build_model(max_multipole_l=2)
+
+    mp1_state = mp1.state_dict()
+    mp2_state = mp2.state_dict()
+    assert set(mp2_state) - set(mp1_state) == {"multipole_readout.mix.2.weight"}
+    assert not (set(mp1_state) - set(mp2_state))
+    for name, value in mp1_state.items():
+        torch.testing.assert_close(value, mp2_state[name], rtol=0.0, atol=0.0)
+
+
+def test_l1_periodic_and_slab_full_ewald_have_finite_energy_and_force():
+    dtype = torch.float64
+    generator = torch.Generator().manual_seed(21)
+    pos_data = torch.rand(4, 3, generator=generator, dtype=dtype) * 6.0
+    batch = torch.zeros(4, dtype=torch.long)
+    cell = (torch.eye(3, dtype=dtype) * 8.0).unsqueeze(0)
+    monopole = torch.randn(4, 1, generator=generator, dtype=dtype)
+    dipole = torch.randn(4, 1, 3, generator=generator, dtype=dtype)
+
+    for boundary in ("periodic", "slab"):
+        module = build_long_range_module(
+            mode="reciprocal-spectral-v1",
+            feature_dim=8,
+            reciprocal_backend="mesh_fft",
+            boundary=boundary,
+            mesh_size=16,
+            source_channels=1,
+            green_mode="poisson",
+            assignment="pcs",
+            neutralize=True,
+            slab_padding_factor=2,
+            mesh_fft_full_ewald=True,
+        ).to(dtype)
+        pos = pos_data.clone().requires_grad_(True)
+        energy = module.forward_multipole(
+            pos, batch, cell, monopole, dipole, quadrupole=None
+        ).sum()
+        force = -torch.autograd.grad(energy, pos)[0]
+        assert torch.isfinite(energy)
+        assert torch.isfinite(force).all()
+
+
+def test_l1_export_source_layout_contains_q_and_mu_only():
+    torch.set_default_dtype(torch.float64)
+    model = _build_model(max_multipole_l=1).double().eval()
+    box = 8.0
+    cell = (torch.eye(3, dtype=torch.float64) * box).reshape(1, 3, 3)
+    atomic_numbers = torch.tensor([1, 6, 7, 8])
+    pos = torch.rand(4, 3, generator=torch.Generator().manual_seed(9), dtype=torch.float64) * box
+    batch = torch.zeros(4, dtype=torch.long)
+    edge_src, edge_dst, shifts = _neighbor_list(pos, cell[0], r_max=4.5)
+
+    _, source = model(
+        pos,
+        atomic_numbers,
+        batch,
+        edge_src,
+        edge_dst,
+        shifts,
+        cell,
+        return_reciprocal_source=True,
+    )
+
+    channels = model.multipole_readout.source_channels
+    assert source.shape == (4, 4 * channels)
+    assert torch.isfinite(source).all()
+
+
 def _neighbor_list(pos, cell, r_max):
     """Minimal-image periodic neighbor list. Returns edge_src(j), edge_dst(i), unit_shifts;
     model edge vec = pos[i] - pos[j] + unit_shifts @ cell."""

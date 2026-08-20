@@ -69,10 +69,11 @@ def test_periodic_training_stages_share_backbone_and_use_matched_step_budget(tmp
         "backbone",
         "SR-4-continue",
         "ES-q",
+        "ES-mp1",
         "ES-mp2",
     ]
-    assert [stage["expected_global_step"] for stage in stages] == [1000, 1500, 500, 500]
-    assert [stage["optimizer_steps_this_stage"] for stage in stages] == [1000, 500, 500, 500]
+    assert [stage["expected_global_step"] for stage in stages] == [1000, 1500, 500, 500, 500]
+    assert [stage["optimizer_steps_this_stage"] for stage in stages] == [1000, 500, 500, 500, 500]
     backbone_final = str(output_dir / "backbone" / "model_final.pth")
     for stage in stages:
         command = stage["command"]
@@ -94,8 +95,11 @@ def test_periodic_training_stages_share_backbone_and_use_matched_step_budget(tmp
         assert _option(command, "--long-range-mesh-size") == "32"
         assert _option(command, "--long-range-assignment") == "pcs"
     assert "--long-range-max-multipole-l" not in stages[2]["command"]
-    assert _option(stages[3]["command"], "--long-range-max-multipole-l") == "2"
-    assert "--long-range-mesh-fft-full-ewald" in stages[3]["command"]
+    assert _option(stages[3]["command"], "--long-range-max-multipole-l") == "1"
+    assert _option(stages[4]["command"], "--long-range-max-multipole-l") == "2"
+    for stage in stages[3:]:
+        assert _option(stage["command"], "--long-range-multipole-gate-init") == "0.1"
+        assert "--long-range-mesh-fft-full-ewald" in stage["command"]
 
 
 def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path, monkeypatch):
@@ -155,5 +159,5 @@ def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path, m
     assert run_manifest["source_commit"] == "fixture-commit"
     assert run_manifest["source_status"] == "prevalidated-clean"
     assert [stage["name"] for stage in commands] == [
-        "backbone", "SR-4-continue", "ES-q", "ES-mp2"
+        "backbone", "SR-4-continue", "ES-q", "ES-mp1", "ES-mp2"
     ]

@@ -88,7 +88,7 @@ def build_training_stages(
     batch_size: int = 1,
     seed: int = 0,
 ) -> list[dict]:
-    """Build the shared backbone and three matched branch commands."""
+    """Build the shared backbone and four matched branch commands."""
     boundary = str(manifest["boundary"])
     if boundary not in {"nonperiodic", "periodic", "slab"}:
         raise ValueError(f"unsupported boundary: {boundary!r}")
@@ -173,21 +173,22 @@ def build_training_stages(
             extra=long_range + warm_start,
         )
     )
-    multipole = long_range + [
-        "--long-range-max-multipole-l", "2",
-        "--long-range-multipole-gate-init", "0.1",
-    ]
-    if boundary != "nonperiodic":
-        multipole.append("--long-range-mesh-fft-full-ewald")
-    stages.append(
-        _stage(
-            name="ES-mp2",
-            common=common,
-            output_dir=output_dir,
-            epochs=branch_epochs,
-            max_steps=branch_steps,
-            optimizer_steps_this_stage=branch_steps,
-            extra=multipole + warm_start,
+    for max_multipole_l in (1, 2):
+        multipole = long_range + [
+            "--long-range-max-multipole-l", str(max_multipole_l),
+            "--long-range-multipole-gate-init", "0.1",
+        ]
+        if boundary != "nonperiodic":
+            multipole.append("--long-range-mesh-fft-full-ewald")
+        stages.append(
+            _stage(
+                name=f"ES-mp{max_multipole_l}",
+                common=common,
+                output_dir=output_dir,
+                epochs=branch_epochs,
+                max_steps=branch_steps,
+                optimizer_steps_this_stage=branch_steps,
+                extra=multipole + warm_start,
+            )
         )
-    )
     return stages
