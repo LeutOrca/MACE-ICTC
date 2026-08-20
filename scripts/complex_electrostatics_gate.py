@@ -22,6 +22,9 @@ def evaluate(metrics: dict, stage: str) -> dict:
         checks = {
             "ood_improvement_ge_10pct": (sr - es) / sr >= 0.10,
             "response_cosine_ge_0p8": float(metrics["candidate"]["response_cosine"]) >= 0.8,
+            "response_metrics_complete": bool(
+                metrics["candidate"].get("response_metrics_complete", False)
+            ),
             "id_degradation_le_2pct": (es_id - sr_id) / sr_id <= 0.02,
             "charge_conservation": bool(metrics["candidate"]["charge_conservation"]),
             "no_nan_or_instability": bool(metrics["candidate"]["stable"]) and _finite(sr, es, sr_id, es_id),
