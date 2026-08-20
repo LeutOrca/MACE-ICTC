@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+from mace_ictc.bench.electrostatic_response_pilot import (
+    build_training_stages,
+    fit_atomic_reference_energies,
+)
+
+
+def _option(command: list[str], name: str) -> str:
+    return command[command.index(name) + 1]
+
+
+def _load_runner_module():
+    root = Path(__file__).resolve().parents[2]
+    path = root / "scripts/run_electrostatic_response_pilot.py"
+    spec = importlib.util.spec_from_file_location("run_electrostatic_response_pilot", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fixed_composition_atomic_reference_uses_recorded_minimum_norm_fit(tmp_path):
+    path = tmp_path / "processed_train.h5"
+    with h5py.File(path, "w") as handle:
+        for index, energy in enumerate((-10.0, -11.0, -9.0)):
+            group = handle.create_group(f"sample_{index}")
+            group.create_dataset("A", data=np.asarray([1, 1, 8], dtype=np.int64))
+            group.create_dataset("y", data=np.float64(energy))
+
+    fit = fit_atomic_reference_energies(path)
+
+    assert fit["atomic_numbers"] == [1, 8]
+    np.testing.assert_allclose(fit["atomic_energies_eV"], [-4.0, -2.0])
+    assert fit["design_rank"] == 1
+    assert fit["num_elements"] == 2
+    assert fit["rank_deficient"] is True
+    assert fit["method"] == "minimum_norm_least_squares_total_energy_vs_composition"
+    np.testing.assert_allclose(fit["fit_rmse_eV"], np.sqrt(2.0 / 3.0))
+
+
+def test_periodic_training_stages_share_backbone_and_use_matched_step_budget(tmp_path):
+    data_dir = tmp_path / "data"
+    output_dir = tmp_path / "run"
+    fit = {"atomic_numbers": [1, 8], "atomic_energies_eV": [-4.0, -2.0]}
+    manifest = {
+        "boundary": "periodic",
+        "max_radius": 5.0,
+        "split_counts": {"train": 1000, "val": 300, "test": 293},
+    }
+
+    stages = build_training_stages(
+        python_executable=Path("/opt/ictc/bin/python"),
+        data_dir=data_dir,
+        output_dir=output_dir,
+        manifest=manifest,
+        atomic_reference_fit=fit,
+    )
+
+    assert [stage["name"] for stage in stages] == [
+        "backbone",
+        "SR-4-continue",
+        "ES-q",
+        "ES-mp2",
+    ]
+    assert [stage["expected_global_step"] for stage in stages] == [1000, 1500, 500, 500]
+    assert [stage["optimizer_steps_this_stage"] for stage in stages] == [1000, 500, 500, 500]
+    backbone_final = str(output_dir / "backbone" / "model_final.pth")
+    for stage in stages:
+        command = stage["command"]
+        assert _option(command, "--channels") == "64"
+        assert _option(command, "--num-interaction") == "4"
+        assert _option(command, "--max-radius") == "5"
+        assert _option(command, "--lr-scheduler") == "none"
+        assert "--total-charge-conditioning" in command
+        assert "--no-shuffle" in command
+    assert "--resume-checkpoint" not in stages[0]["command"]
+    assert _option(stages[1]["command"], "--resume-checkpoint") == backbone_final
+    assert "--resume-training-state" in stages[1]["command"]
+    for stage in stages[2:]:
+        command = stage["command"]
+        assert _option(command, "--resume-checkpoint") == backbone_final
+        assert "--finetune" in command
+        assert _option(command, "--long-range-boundary") == "periodic"
+        assert _option(command, "--long-range-reciprocal-backend") == "mesh_fft"
+        assert _option(command, "--long-range-mesh-size") == "32"
+        assert _option(command, "--long-range-assignment") == "pcs"
+    assert "--long-range-max-multipole-l" not in stages[2]["command"]
+    assert _option(stages[3]["command"], "--long-range-max-multipole-l") == "2"
+    assert "--long-range-mesh-fft-full-ewald" in stages[3]["command"]
+
+
+def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path):
+    module = _load_runner_module()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for split in ("train", "val", "test"):
+        with h5py.File(data_dir / f"processed_{split}.h5", "w") as handle:
+            group = handle.create_group("sample_0")
+            group.create_dataset("A", data=np.asarray([1, 1, 8], dtype=np.int64))
+            group.create_dataset("y", data=np.float64(-10.0))
+    manifest = {
+        "processed_data_dir": str(data_dir),
+        "theory_id": "revPBE0-D3",
+        "boundary": "periodic",
+        "max_radius": 5.0,
+        "contains_explicit_water": True,
+        "total_charge_schema": "per_graph_scalar_v1",
+        "total_charge_e": 0.0,
+        "charge_background": "none",
+        "split_counts": {"train": 1, "val": 1, "test": 1},
+        "natoms": 3,
+        "source_sha256": "fixture",
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    output_dir = tmp_path / "run"
+
+    with pytest.raises(RuntimeError, match="approved-explicit-water"):
+        module.main(
+            [
+                "--data-manifest", str(manifest_path),
+                "--output-dir", str(output_dir),
+                "--dry-run",
+            ]
+        )
+
+    assert module.main(
+        [
+            "--data-manifest", str(manifest_path),
+            "--output-dir", str(output_dir),
+            "--approved-explicit-water",
+            "--dry-run",
+        ]
+    ) == 0
+    run_manifest = json.loads((output_dir / "run_manifest.json").read_text())
+    commands = json.loads((output_dir / "training_commands.json").read_text())
+    assert run_manifest["explicit_water_approval_recorded"] is True
+    assert run_manifest["theory_id"] == "revPBE0-D3"
+    assert [stage["name"] for stage in commands] == [
+        "backbone", "SR-4-continue", "ES-q", "ES-mp2"
+    ]
