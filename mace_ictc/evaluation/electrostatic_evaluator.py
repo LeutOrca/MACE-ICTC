@@ -20,6 +20,13 @@ def _move_batch(batch, *, device: torch.device, dtype: torch.dtype) -> dict[str,
         total_charge = torch.zeros(cell.shape[0], device=device, dtype=dtype)
     else:
         total_charge = total_charge.to(device=device, dtype=dtype).reshape(-1)
+    force_mask = extras.get("force_mask")
+    if force_mask is None:
+        force_mask = torch.ones(batch[0].shape[0], device=device, dtype=torch.bool)
+    else:
+        force_mask = force_mask.to(device=device, dtype=torch.bool).reshape(-1)
+        if force_mask.numel() != batch[0].shape[0]:
+            raise ValueError("force_mask must contain one value per atom")
     return {
         "pos": batch[0].to(device=device, dtype=dtype),
         "atomic_numbers": batch[1].to(device=device, dtype=torch.long),
@@ -31,6 +38,7 @@ def _move_batch(batch, *, device: torch.device, dtype: torch.dtype) -> dict[str,
         "edge_shifts": batch[7].to(device=device, dtype=dtype),
         "cell": cell,
         "total_charge": total_charge,
+        "force_mask": force_mask,
     }
 
 
@@ -85,6 +93,30 @@ def evaluate_matched_batch(
         atomic_energy_keys=atomic_energy_keys,
         atomic_energy_values=atomic_energy_values,
     )
+    rank_ablated_energy = None
+    rank_ablated_force = None
+    rank_ablation_l = None
+    readout = getattr(model, "multipole_readout", None)
+    max_multipole_l = int(getattr(model, "long_range_max_multipole_l", 0))
+    if readout is not None and max_multipole_l in (1, 2):
+        mix = getattr(readout, "mix", None)
+        if mix is None or len(mix) <= max_multipole_l:
+            raise RuntimeError("multipole readout lacks the requested highest-rank mixer")
+        highest_weight = mix[max_multipole_l].weight
+        saved_weight = highest_weight.detach().clone()
+        with torch.no_grad():
+            highest_weight.zero_()
+        try:
+            rank_ablated_energy, rank_ablated_force = _forward_energy_force(
+                model,
+                tensors,
+                atomic_energy_keys=atomic_energy_keys,
+                atomic_energy_values=atomic_energy_values,
+            )
+        finally:
+            with torch.no_grad():
+                highest_weight.copy_(saved_weight)
+        rank_ablation_l = max_multipole_l
     saved_head = getattr(model, "long_range_module", None)
     model.long_range_module = None
     try:
@@ -96,7 +128,7 @@ def evaluate_matched_batch(
         )
     finally:
         model.long_range_module = saved_head
-    return {
+    result = {
         "reference_energy": tensors["reference_energy"].detach(),
         "reference_force": tensors["reference_force"].detach(),
         "total_energy": total_energy,
@@ -108,7 +140,17 @@ def evaluate_matched_batch(
         ).detach(),
         "batch": tensors["batch"].detach(),
         "total_charge": tensors["total_charge"].detach(),
+        "force_mask": tensors["force_mask"].detach(),
     }
+    if rank_ablation_l is not None:
+        result.update(
+            {
+                "rank_ablated_energy": rank_ablated_energy,
+                "rank_ablated_force": rank_ablated_force,
+                "rank_ablation_l": rank_ablation_l,
+            }
+        )
+    return result
 
 
 def extract_reciprocal_source(

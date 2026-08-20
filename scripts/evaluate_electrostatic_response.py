@@ -118,6 +118,7 @@ def _evaluate_checkpoint(
             "backbone_energy",
             "backbone_force",
             "atom_counts",
+            "force_mask",
         )
     }
     source_monopole: list[np.ndarray] = []
@@ -138,6 +139,9 @@ def _evaluate_checkpoint(
         )
         for key in accumulated:
             accumulated[key].append(matched[key])
+        for key in ("rank_ablated_energy", "rank_ablated_force"):
+            if key in matched:
+                accumulated.setdefault(key, []).append(matched[key])
 
         source = extract_reciprocal_source(model, batch, device=device)
         if source is not None:
@@ -175,6 +179,22 @@ def _evaluate_checkpoint(
         backbone_energy=_cat(accumulated["backbone_energy"]),
         backbone_force=_cat(accumulated["backbone_force"]),
         atom_counts=_cat(accumulated["atom_counts"]),
+        force_mask=_cat(accumulated["force_mask"]),
+        rank_ablated_energy=(
+            _cat(accumulated["rank_ablated_energy"])
+            if "rank_ablated_energy" in accumulated
+            else None
+        ),
+        rank_ablated_force=(
+            _cat(accumulated["rank_ablated_force"])
+            if "rank_ablated_force" in accumulated
+            else None
+        ),
+        rank_ablation_l=(
+            int(getattr(model, "long_range_max_multipole_l", 0))
+            if "rank_ablated_energy" in accumulated
+            else None
+        ),
     )
     sources = None
     if source_monopole:
