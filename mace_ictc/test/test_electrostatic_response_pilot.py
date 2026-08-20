@@ -98,8 +98,15 @@ def test_periodic_training_stages_share_backbone_and_use_matched_step_budget(tmp
     assert "--long-range-mesh-fft-full-ewald" in stages[3]["command"]
 
 
-def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path):
+def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path, monkeypatch):
     module = _load_runner_module()
+    monkeypatch.setenv("MACE_ICTC_SOURCE_COMMIT", "fixture-commit")
+    monkeypatch.setenv("MACE_ICTC_SOURCE_STATUS", "prevalidated-clean")
+    monkeypatch.setattr(
+        module,
+        "_git",
+        lambda command: (_ for _ in ()).throw(AssertionError("runtime git should not be used")),
+    )
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     for split in ("train", "val", "test"):
@@ -145,6 +152,8 @@ def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path):
     commands = json.loads((output_dir / "training_commands.json").read_text())
     assert run_manifest["explicit_water_approval_recorded"] is True
     assert run_manifest["theory_id"] == "revPBE0-D3"
+    assert run_manifest["source_commit"] == "fixture-commit"
+    assert run_manifest["source_status"] == "prevalidated-clean"
     assert [stage["name"] for stage in commands] == [
         "backbone", "SR-4-continue", "ES-q", "ES-mp2"
     ]

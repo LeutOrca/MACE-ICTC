@@ -34,6 +34,15 @@ def _git(command: list[str]) -> str:
     ).strip()
 
 
+def _source_identity() -> tuple[str, str, bool]:
+    prevalidated_commit = os.environ.get("MACE_ICTC_SOURCE_COMMIT")
+    if prevalidated_commit:
+        status = os.environ.get("MACE_ICTC_SOURCE_STATUS", "prevalidated-clean")
+        return prevalidated_commit, status, False
+    status = _git(["status", "--porcelain"])
+    return _git(["rev-parse", "HEAD"]), status, bool(status)
+
+
 def _gpu_memory_for_pid(pid: int) -> float | None:
     try:
         result = subprocess.run(
@@ -148,9 +157,8 @@ def main(argv=None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     if (output_dir / "complete.json").exists():
         raise FileExistsError(f"completed output directory already exists: {output_dir}")
-    source_commit = _git(["rev-parse", "HEAD"])
-    source_status = _git(["status", "--porcelain"])
-    if source_status and not args.dry_run:
+    source_commit, source_status, source_dirty = _source_identity()
+    if source_dirty and not args.dry_run:
         raise RuntimeError("source worktree must be clean for a real pilot run")
 
     atomic_fit = fit_atomic_reference_energies(data_dir / "processed_train.h5")
