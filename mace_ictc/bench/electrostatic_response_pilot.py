@@ -87,6 +87,8 @@ def build_training_stages(
     branch_steps: int = 500,
     batch_size: int = 1,
     seed: int = 0,
+    backbone_checkpoint: Path | None = None,
+    branches: tuple[str, ...] = ("SR-4-continue", "ES-q", "ES-mp1", "ES-mp2"),
 ) -> list[dict]:
     """Build the shared backbone and four matched branch commands."""
     boundary = str(manifest["boundary"])
@@ -124,31 +126,44 @@ def build_training_stages(
         "--num-workers", "4",
         "--log-interval", "10",
     ]
-    stages = [
-        _stage(
-            name="backbone",
-            common=common,
-            output_dir=output_dir,
-            epochs=backbone_epochs,
-            max_steps=backbone_steps,
-            optimizer_steps_this_stage=backbone_steps,
+    allowed_branches = ("SR-4-continue", "ES-q", "ES-mp1", "ES-mp2")
+    unknown = set(branches) - set(allowed_branches)
+    if unknown:
+        raise ValueError(f"unsupported branches: {sorted(unknown)}")
+    if len(set(branches)) != len(branches):
+        raise ValueError("branches must not contain duplicates")
+    selected = set(branches)
+
+    stages = []
+    if backbone_checkpoint is None:
+        stages.append(
+            _stage(
+                name="backbone",
+                common=common,
+                output_dir=output_dir,
+                epochs=backbone_epochs,
+                max_steps=backbone_steps,
+                optimizer_steps_this_stage=backbone_steps,
+            )
         )
-    ]
-    backbone_final = stages[0]["final_checkpoint"]
-    stages.append(
-        _stage(
-            name="SR-4-continue",
-            common=common,
-            output_dir=output_dir,
-            epochs=backbone_epochs + branch_epochs,
-            max_steps=backbone_steps + branch_steps,
-            optimizer_steps_this_stage=branch_steps,
-            extra=[
-                "--resume-checkpoint", backbone_final,
-                "--resume-training-state",
-            ],
+        backbone_final = stages[0]["final_checkpoint"]
+    else:
+        backbone_final = str(Path(backbone_checkpoint))
+    if "SR-4-continue" in selected:
+        stages.append(
+            _stage(
+                name="SR-4-continue",
+                common=common,
+                output_dir=output_dir,
+                epochs=backbone_epochs + branch_epochs,
+                max_steps=backbone_steps + branch_steps,
+                optimizer_steps_this_stage=branch_steps,
+                extra=[
+                    "--resume-checkpoint", backbone_final,
+                    "--resume-training-state",
+                ],
+            )
         )
-    )
     long_range = [
         "--long-range-mode", "reciprocal-spectral-v1",
         "--long-range-boundary", boundary,
@@ -162,18 +177,22 @@ def build_training_stages(
         if boundary == "slab":
             long_range += ["--long-range-slab-padding-factor", "2"]
     warm_start = ["--resume-checkpoint", backbone_final, "--finetune"]
-    stages.append(
-        _stage(
-            name="ES-q",
-            common=common,
-            output_dir=output_dir,
-            epochs=branch_epochs,
-            max_steps=branch_steps,
-            optimizer_steps_this_stage=branch_steps,
-            extra=long_range + warm_start,
+    if "ES-q" in selected:
+        stages.append(
+            _stage(
+                name="ES-q",
+                common=common,
+                output_dir=output_dir,
+                epochs=branch_epochs,
+                max_steps=branch_steps,
+                optimizer_steps_this_stage=branch_steps,
+                extra=long_range + warm_start,
+            )
         )
-    )
     for max_multipole_l in (1, 2):
+        name = f"ES-mp{max_multipole_l}"
+        if name not in selected:
+            continue
         multipole = long_range + [
             "--long-range-max-multipole-l", str(max_multipole_l),
             "--long-range-multipole-gate-init", "0.1",
@@ -182,7 +201,7 @@ def build_training_stages(
             multipole.append("--long-range-mesh-fft-full-ewald")
         stages.append(
             _stage(
-                name=f"ES-mp{max_multipole_l}",
+                name=name,
                 common=common,
                 output_dir=output_dir,
                 epochs=branch_epochs,

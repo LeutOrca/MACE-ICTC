@@ -23,6 +23,15 @@ from mace_ictc.utils.checkpoint_metadata import get_checkpoint_e3_state_dict
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _named_path(value: str) -> tuple[str, Path]:
+    if "=" not in value:
+        raise argparse.ArgumentTypeError("checkpoint must use NAME=/absolute/path")
+    name, raw_path = value.split("=", 1)
+    if not name or not raw_path:
+        raise argparse.ArgumentTypeError("checkpoint name and path cannot be empty")
+    return name, Path(raw_path)
+
+
 def _write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
@@ -144,6 +153,19 @@ def main(argv=None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--approved-explicit-water", action="store_true")
     parser.add_argument("--evaluation-splits", default="val,test")
+    parser.add_argument("--backbone-checkpoint", type=Path)
+    parser.add_argument(
+        "--branches",
+        default="SR-4-continue,ES-q,ES-mp1,ES-mp2",
+        help="Comma-separated matched branches to train",
+    )
+    parser.add_argument(
+        "--evaluation-checkpoint",
+        action="append",
+        type=_named_path,
+        default=[],
+        help="Existing NAME=PATH control to include in every response evaluation",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -160,6 +182,21 @@ def main(argv=None) -> int:
     source_commit, source_status, source_dirty = _source_identity()
     if source_dirty and not args.dry_run:
         raise RuntimeError("source worktree must be clean for a real pilot run")
+    backbone_checkpoint = (
+        args.backbone_checkpoint.resolve() if args.backbone_checkpoint is not None else None
+    )
+    if backbone_checkpoint is not None and not backbone_checkpoint.is_file():
+        raise FileNotFoundError(backbone_checkpoint)
+    branches = tuple(value.strip() for value in args.branches.split(",") if value.strip())
+    external_evaluation_checkpoints = [
+        (name, path.resolve()) for name, path in args.evaluation_checkpoint
+    ]
+    for _, path in external_evaluation_checkpoints:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    external_names = [name for name, _ in external_evaluation_checkpoints]
+    if len(set(external_names)) != len(external_names):
+        raise RuntimeError("external evaluation checkpoint names must be unique")
 
     atomic_fit = fit_atomic_reference_energies(data_dir / "processed_train.h5")
     stages = build_training_stages(
@@ -168,7 +205,13 @@ def main(argv=None) -> int:
         output_dir=output_dir,
         manifest=manifest,
         atomic_reference_fit=atomic_fit,
+        backbone_checkpoint=backbone_checkpoint,
+        branches=branches,
     )
+    trained_names = [stage["name"] for stage in stages if stage["name"] != "backbone"]
+    overlap = set(external_names) & set(trained_names)
+    if overlap:
+        raise RuntimeError(f"evaluation checkpoint names overlap trained branches: {sorted(overlap)}")
     for stage in stages:
         Path(stage["final_checkpoint"]).parent.mkdir(parents=True, exist_ok=True)
     _write_json(output_dir / "atomic_reference_fit.json", atomic_fit)
@@ -186,6 +229,12 @@ def main(argv=None) -> int:
         "python_executable": sys.executable,
         "conda_default_env": os.environ.get("CONDA_DEFAULT_ENV"),
         "stages": [stage["name"] for stage in stages],
+        "reused_backbone_checkpoint": (
+            str(backbone_checkpoint) if backbone_checkpoint is not None else None
+        ),
+        "external_evaluation_checkpoints": {
+            name: str(path) for name, path in sorted(external_evaluation_checkpoints)
+        },
     }
     _write_json(output_dir / "run_manifest.json", run_manifest)
     if args.dry_run:
@@ -199,6 +248,11 @@ def main(argv=None) -> int:
         if not previous_pythonpath
         else str(SOURCE_ROOT) + os.pathsep + previous_pythonpath
     )
+    if backbone_checkpoint is not None:
+        _write_json(
+            output_dir / "reused_backbone_audit.json",
+            _audit_checkpoint(backbone_checkpoint, expected_global_step=1000),
+        )
     stage_records = []
     natoms = int(manifest.get("natoms", 0))
     for stage in stages:
@@ -216,7 +270,11 @@ def main(argv=None) -> int:
         stage_records.append(record)
         _write_json(output_dir / "training_stage_records.json", stage_records)
 
-    branch_checkpoints = [stage for stage in stages if stage["name"] != "backbone"]
+    evaluation_checkpoints = list(external_evaluation_checkpoints) + [
+        (stage["name"], Path(stage["final_checkpoint"]))
+        for stage in stages
+        if stage["name"] != "backbone"
+    ]
     evaluation_records = []
     evaluation_script = SOURCE_ROOT / "scripts/evaluate_electrostatic_response.py"
     splits = [value.strip() for value in args.evaluation_splits.split(",") if value.strip()]
@@ -233,8 +291,8 @@ def main(argv=None) -> int:
             "--batch-size", "1",
             "--num-workers", "0",
         ]
-        for stage in branch_checkpoints:
-            command += ["--checkpoint", f"{stage['name']}={stage['final_checkpoint']}"]
+        for checkpoint_name, checkpoint_path in evaluation_checkpoints:
+            command += ["--checkpoint", f"{checkpoint_name}={checkpoint_path}"]
         record = {"split": split, **_run_monitored(command, env=env)}
         completion = json.loads((evaluation_dir / "complete.json").read_text())
         if not completion.get("pass"):

@@ -102,6 +102,31 @@ def test_periodic_training_stages_share_backbone_and_use_matched_step_budget(tmp
         assert "--long-range-mesh-fft-full-ewald" in stage["command"]
 
 
+def test_selected_multipole_branches_can_reuse_an_existing_backbone(tmp_path):
+    external_backbone = tmp_path / "job56160" / "backbone" / "model_final.pth"
+    stages = build_training_stages(
+        python_executable=Path("/opt/ictc/bin/python"),
+        data_dir=tmp_path / "data",
+        output_dir=tmp_path / "run",
+        manifest={
+            "boundary": "periodic",
+            "max_radius": 5.0,
+            "split_counts": {"train": 1000, "val": 300, "test": 293},
+        },
+        atomic_reference_fit={
+            "atomic_numbers": [1, 8],
+            "atomic_energies_eV": [-4.0, -2.0],
+        },
+        backbone_checkpoint=external_backbone,
+        branches=("ES-mp1", "ES-mp2"),
+    )
+
+    assert [stage["name"] for stage in stages] == ["ES-mp1", "ES-mp2"]
+    for stage in stages:
+        assert _option(stage["command"], "--resume-checkpoint") == str(external_backbone)
+        assert "--finetune" in stage["command"]
+
+
 def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path, monkeypatch):
     module = _load_runner_module()
     monkeypatch.setenv("MACE_ICTC_SOURCE_COMMIT", "fixture-commit")
@@ -161,3 +186,57 @@ def test_runner_dry_run_requires_and_records_explicit_water_approval(tmp_path, m
     assert [stage["name"] for stage in commands] == [
         "backbone", "SR-4-continue", "ES-q", "ES-mp1", "ES-mp2"
     ]
+
+
+def test_runner_dry_run_records_reused_backbone_and_external_controls(tmp_path, monkeypatch):
+    module = _load_runner_module()
+    monkeypatch.setenv("MACE_ICTC_SOURCE_COMMIT", "fixture-commit")
+    monkeypatch.setenv("MACE_ICTC_SOURCE_STATUS", "prevalidated-clean")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for split in ("train", "val", "test"):
+        with h5py.File(data_dir / f"processed_{split}.h5", "w") as handle:
+            group = handle.create_group("sample_0")
+            group.create_dataset("A", data=np.asarray([1, 8], dtype=np.int64))
+            group.create_dataset("y", data=np.float64(-3.0))
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "processed_data_dir": str(data_dir),
+                "theory_id": "fixture",
+                "boundary": "periodic",
+                "max_radius": 5.0,
+                "contains_explicit_water": False,
+                "total_charge_schema": "per_graph_scalar_v1",
+                "split_counts": {"train": 1, "val": 1, "test": 1},
+            }
+        )
+    )
+    backbone = tmp_path / "backbone.pth"
+    sr_control = tmp_path / "sr.pth"
+    esq_control = tmp_path / "esq.pth"
+    for path in (backbone, sr_control, esq_control):
+        path.write_bytes(b"fixture")
+    output_dir = tmp_path / "run"
+
+    assert module.main(
+        [
+            "--data-manifest", str(manifest_path),
+            "--output-dir", str(output_dir),
+            "--backbone-checkpoint", str(backbone),
+            "--branches", "ES-mp1,ES-mp2",
+            "--evaluation-checkpoint", f"SR-4-continue={sr_control}",
+            "--evaluation-checkpoint", f"ES-q={esq_control}",
+            "--dry-run",
+        ]
+    ) == 0
+
+    commands = json.loads((output_dir / "training_commands.json").read_text())
+    run_manifest = json.loads((output_dir / "run_manifest.json").read_text())
+    assert [stage["name"] for stage in commands] == ["ES-mp1", "ES-mp2"]
+    assert run_manifest["reused_backbone_checkpoint"] == str(backbone.resolve())
+    assert run_manifest["external_evaluation_checkpoints"] == {
+        "ES-q": str(esq_control.resolve()),
+        "SR-4-continue": str(sr_control.resolve()),
+    }
