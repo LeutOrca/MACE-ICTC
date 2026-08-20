@@ -525,6 +525,17 @@ class H5Dataset(Dataset):
                 dtype=torch.float64,
             ),
         }
+        num_atoms = int(out['pos'].shape[0])
+        if 'force_mask' in g:
+            force_mask = torch.from_numpy(np.asarray(g['force_mask'][:])).to(dtype=torch.bool)
+            if force_mask.ndim != 1 or force_mask.numel() != num_atoms:
+                raise ValueError(
+                    f"force_mask length/shape for sample_{idx} must be [{num_atoms}], "
+                    f"got {tuple(force_mask.shape)}"
+                )
+            out['force_mask'] = force_mask
+        else:
+            out['force_mask'] = torch.ones(num_atoms, dtype=torch.bool)
         for canonical, aliases, dtype in (
             ("dispersion_edge_src", ("dispersion_edge_src", "disp_edge_src"), torch.long),
             ("dispersion_edge_dst", ("dispersion_edge_dst", "disp_edge_dst"), torch.long),
@@ -584,6 +595,9 @@ class H5Dataset(Dataset):
                 pad_A = out['A'][:1].expand(npad).clone() if N > 0 else out['A'].new_zeros(npad)
                 out['A'] = torch.cat([out['A'], pad_A], dim=0)
                 out['force'] = torch.cat([out['force'], out['force'].new_zeros(npad, 3)], dim=0)
+                out['force_mask'] = torch.cat(
+                    [out['force_mask'], torch.zeros(npad, dtype=torch.bool)], dim=0
+                )
                 atom_mask = torch.cat([atom_mask, torch.zeros(npad, dtype=torch.float64)], dim=0)
                 for k in (
                     "charge_per_atom", "dipole_per_atom", "magnetic_moment_per_atom",

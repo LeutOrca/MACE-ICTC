@@ -27,6 +27,10 @@ so each size-bucket is exactly one fixed shape = one compile.
 Node padding (``pad_nodes_to_max`` / bucketing) is a numeric no-op: dummy edges get
 length >> max_radius (masked by the model), and ``atom_mask`` zeros dummy atoms in the
 energy sum and excludes them from the loss denominators.
+
+An optional per-atom ``force_mask`` excludes fixed atoms only from force losses and
+force metrics. It intentionally leaves energy sums, neighbors, and electrostatic
+sources unchanged.
 """
 
 from __future__ import annotations
@@ -1038,6 +1042,13 @@ class ForceTrainer:
         atom_mask = None
         if isinstance(extras, dict) and torch.is_tensor(extras.get("atom_mask", None)):
             atom_mask = extras["atom_mask"].to(device=self.device, dtype=pos.dtype).view(-1)
+        force_mask = None
+        if isinstance(extras, dict) and torch.is_tensor(extras.get("force_mask", None)):
+            force_mask = extras["force_mask"].to(device=self.device, dtype=torch.bool).view(-1)
+            if force_mask.numel() != pos.shape[0]:
+                raise ValueError(
+                    f"force_mask must contain one value per atom: {force_mask.numel()} != {pos.shape[0]}"
+                )
 
         def _mol_sum(x):
             if atom_mask is not None:
@@ -1167,12 +1178,17 @@ class ForceTrainer:
         force_ref_scaled = force_ref * self.force_shift_value
 
         if atom_mask is not None:
-            mb = atom_mask.bool()
-            f_pred_l, force_ref_l = f_pred[mb], force_ref_scaled[mb]
+            atom_loss_mask = atom_mask.bool()
             num_atoms_per_mol = scatter(atom_mask, batch_idx, dim=0, reduce="sum")
         else:
-            f_pred_l, force_ref_l = f_pred, force_ref_scaled
+            atom_loss_mask = torch.ones(pos.shape[0], device=self.device, dtype=torch.bool)
             num_atoms_per_mol = scatter(torch.ones_like(batch_idx), batch_idx, dim=0, reduce="sum")
+
+        if force_mask is not None:
+            atom_loss_mask = atom_loss_mask & force_mask
+        if not bool(atom_loss_mask.any().item()):
+            raise ValueError("force_mask selects no atoms in the batch")
+        f_pred_l, force_ref_l = f_pred[atom_loss_mask], force_ref_scaled[atom_loss_mask]
 
         force_loss = self._loss_term(f_pred_l, force_ref_l)
 

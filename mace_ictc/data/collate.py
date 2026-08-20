@@ -147,6 +147,9 @@ def collate_fn_h5(batch_list):
         "polarizability_per_atom",
         "quadrupole_per_atom",
         "born_effective_charge_per_atom",
+        # Optional physical force-label mask. Unlike atom_mask, this does not remove
+        # atoms from energies, graph topology, or long-range source construction.
+        "force_mask",
         # node-padding mask (pad_nodes_to_max): concatenated per-node like a label so it
         # rides through to the trainer, which uses it to zero dummy-atom energy + exclude
         # dummies from loss denominators. Per-frame offsets work unchanged because pos is
