@@ -118,6 +118,55 @@ def _all_finite(value) -> bool:
     return True
 
 
+def bootstrap_group_mean(
+    values,
+    group_ids,
+    *,
+    seed: int = 0,
+    n_resamples: int = 2000,
+) -> dict:
+    """Estimate a mean and 95% interval by resampling whole environment groups."""
+    values = _array(values, name="bootstrap values").reshape(-1)
+    groups = np.asarray(group_ids).reshape(-1)
+    if values.size == 0:
+        raise ValueError("bootstrap values cannot be empty")
+    if groups.size != values.size:
+        raise ValueError("group_ids must have one entry per bootstrap value")
+    if int(n_resamples) < 1:
+        raise ValueError("n_resamples must be positive")
+
+    unique_groups, inverse = np.unique(groups.astype(str), return_inverse=True)
+    group_count = int(unique_groups.size)
+    group_sums = np.bincount(inverse, weights=values, minlength=group_count)
+    group_sizes = np.bincount(inverse, minlength=group_count)
+    estimate = float(np.mean(values))
+    identifiable = group_count > 1
+    if identifiable:
+        rng = np.random.default_rng(int(seed))
+        sampled_means = np.empty(int(n_resamples), dtype=np.float64)
+        for index in range(int(n_resamples)):
+            sampled = rng.integers(0, group_count, size=group_count)
+            sampled_means[index] = float(
+                group_sums[sampled].sum() / group_sizes[sampled].sum()
+            )
+        ci_low, ci_high = np.quantile(sampled_means, [0.025, 0.975])
+    else:
+        ci_low = ci_high = estimate
+
+    return {
+        "samples": int(values.size),
+        "groups": group_count,
+        "estimate": estimate,
+        "ci95_low": float(ci_low),
+        "ci95_high": float(ci_high),
+        "seed": int(seed),
+        "n_resamples": int(n_resamples),
+        "interval_identifiable": identifiable,
+        "positive_detected": bool(identifiable and ci_low > 0.0),
+        "negative_detected": bool(identifiable and ci_high < 0.0),
+    }
+
+
 def decode_reciprocal_source(
     packed,
     *,

@@ -28,6 +28,44 @@ def _load_runner_module():
     return module
 
 
+def _load_evaluator_module():
+    root = Path(__file__).resolve().parents[2]
+    path = root / "scripts/evaluate_electrostatic_response.py"
+    spec = importlib.util.spec_from_file_location("evaluate_electrostatic_response", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_response_evaluator_marks_structure_id_grouping_as_fallback():
+    module = _load_evaluator_module()
+    group_ids, basis = module._resolve_group_ids(
+        {"source_ids": {"val": [41, 42]}}, split="val", structures=2
+    )
+
+    np.testing.assert_array_equal(group_ids, [41, 42])
+    assert basis == "structure_id_fallback"
+
+
+def test_per_graph_force_delta_uses_only_selected_atoms():
+    module = _load_evaluator_module()
+    reference = np.zeros((3, 3))
+    full = np.asarray([[1.0, 0.0, 0.0], [100.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    ablated = np.asarray([[2.0, 0.0, 0.0], [0.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+
+    delta, retained = module._per_graph_force_mae_delta(
+        reference=reference,
+        full=full,
+        ablated=ablated,
+        atom_counts=np.asarray([2, 1]),
+        force_mask=np.asarray([True, False, True]),
+    )
+
+    np.testing.assert_allclose(delta, [1.0 / 3.0, 2.0 / 3.0])
+    np.testing.assert_array_equal(retained, [0, 1])
+
+
 def test_fixed_composition_atomic_reference_uses_recorded_minimum_norm_fit(tmp_path):
     path = tmp_path / "processed_train.h5"
     with h5py.File(path, "w") as handle:

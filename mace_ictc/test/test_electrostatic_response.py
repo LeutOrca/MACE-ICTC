@@ -10,6 +10,7 @@ from mace_ictc.evaluation.electrostatic_evaluator import (
     extract_reciprocal_source,
 )
 from mace_ictc.evaluation.electrostatic_response import (
+    bootstrap_group_mean,
     decode_reciprocal_source,
     summarize_electrostatic_response,
     summarize_electrostatic_sources,
@@ -79,6 +80,28 @@ class _RankedHeadModel(nn.Module):
             for rank, layer in enumerate(self.multipole_readout.mix):
                 energy = energy + layer.weight.reshape(()) * pos[:, rank : rank + 1]
         return energy
+
+
+def test_group_bootstrap_is_deterministic_and_resamples_whole_groups():
+    summary = bootstrap_group_mean(
+        values=np.asarray([1.0, 1.0, -1.0, -1.0]),
+        group_ids=np.asarray(["positive", "positive", "negative", "negative"]),
+        seed=7,
+        n_resamples=1000,
+    )
+
+    assert summary["groups"] == 2
+    assert summary["samples"] == 4
+    assert summary["estimate"] == 0.0
+    assert summary["ci95_low"] == -1.0
+    assert summary["ci95_high"] == 1.0
+    assert summary["positive_detected"] is False
+    assert summary == bootstrap_group_mean(
+        values=np.asarray([1.0, 1.0, -1.0, -1.0]),
+        group_ids=np.asarray(["positive", "positive", "negative", "negative"]),
+        seed=7,
+        n_resamples=1000,
+    )
 
 
 def test_response_summary_isolates_the_additive_long_range_head():

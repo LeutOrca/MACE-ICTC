@@ -20,6 +20,7 @@ from mace_ictc.evaluation.electrostatic_evaluator import (
     extract_reciprocal_source,
 )
 from mace_ictc.evaluation.electrostatic_response import (
+    bootstrap_group_mean,
     decode_reciprocal_source,
     summarize_electrostatic_response,
     summarize_electrostatic_sources,
@@ -94,6 +95,55 @@ def _cat(values: list[torch.Tensor]) -> np.ndarray:
     return torch.cat([value.detach().cpu() for value in values], dim=0).numpy()
 
 
+def _resolve_group_ids(manifest: dict, *, split: str, structures: int) -> tuple[np.ndarray, str]:
+    for key, basis in (
+        ("environment_group_ids", "environment_group_id"),
+        ("source_ids", "structure_id_fallback"),
+        ("source_indices", "structure_id_fallback"),
+    ):
+        values = manifest.get(key)
+        if isinstance(values, dict) and split in values:
+            group_ids = np.asarray(values[split]).reshape(-1)
+            if group_ids.size != structures:
+                raise RuntimeError(
+                    f"manifest {key}[{split!r}] has {group_ids.size} entries; "
+                    f"expected {structures}"
+                )
+            return group_ids, basis
+    return np.arange(structures), "structure_position_fallback"
+
+
+def _per_graph_force_mae_delta(
+    *,
+    reference: np.ndarray,
+    full: np.ndarray,
+    ablated: np.ndarray,
+    atom_counts: np.ndarray,
+    force_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    values = []
+    retained_graphs = []
+    offset = 0
+    for graph_index, raw_count in enumerate(atom_counts):
+        count = int(raw_count)
+        graph_slice = slice(offset, offset + count)
+        selected = np.asarray(force_mask[graph_slice], dtype=bool)
+        offset += count
+        if not selected.any():
+            continue
+        full_error = np.mean(np.abs(full[graph_slice][selected] - reference[graph_slice][selected]))
+        ablated_error = np.mean(
+            np.abs(ablated[graph_slice][selected] - reference[graph_slice][selected])
+        )
+        values.append(float(ablated_error - full_error))
+        retained_graphs.append(graph_index)
+    if offset != reference.shape[0]:
+        raise RuntimeError("atom_counts do not cover the force arrays")
+    if not values:
+        raise RuntimeError("force_mask selects no atoms in any graph")
+    return np.asarray(values), np.asarray(retained_graphs, dtype=np.int64)
+
+
 def _evaluate_checkpoint(
     *,
     name: str,
@@ -102,6 +152,8 @@ def _evaluate_checkpoint(
     loader,
     device: torch.device,
     log_interval: int,
+    group_ids: np.ndarray,
+    grouping_basis: str,
 ) -> dict:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -171,24 +223,21 @@ def _evaluate_checkpoint(
         torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - start
 
+    arrays = {key: _cat(values) for key, values in accumulated.items()}
     response = summarize_electrostatic_response(
-        reference_energy=_cat(accumulated["reference_energy"]),
-        reference_force=_cat(accumulated["reference_force"]),
-        total_energy=_cat(accumulated["total_energy"]),
-        total_force=_cat(accumulated["total_force"]),
-        backbone_energy=_cat(accumulated["backbone_energy"]),
-        backbone_force=_cat(accumulated["backbone_force"]),
-        atom_counts=_cat(accumulated["atom_counts"]),
-        force_mask=_cat(accumulated["force_mask"]),
+        reference_energy=arrays["reference_energy"],
+        reference_force=arrays["reference_force"],
+        total_energy=arrays["total_energy"],
+        total_force=arrays["total_force"],
+        backbone_energy=arrays["backbone_energy"],
+        backbone_force=arrays["backbone_force"],
+        atom_counts=arrays["atom_counts"],
+        force_mask=arrays["force_mask"],
         rank_ablated_energy=(
-            _cat(accumulated["rank_ablated_energy"])
-            if "rank_ablated_energy" in accumulated
-            else None
+            arrays.get("rank_ablated_energy")
         ),
         rank_ablated_force=(
-            _cat(accumulated["rank_ablated_force"])
-            if "rank_ablated_force" in accumulated
-            else None
+            arrays.get("rank_ablated_force")
         ),
         rank_ablation_l=(
             int(getattr(model, "long_range_max_multipole_l", 0))
@@ -196,6 +245,30 @@ def _evaluate_checkpoint(
             else None
         ),
     )
+    head_delta, retained_graphs = _per_graph_force_mae_delta(
+        reference=arrays["reference_force"],
+        full=arrays["total_force"],
+        ablated=arrays["backbone_force"],
+        atom_counts=arrays["atom_counts"],
+        force_mask=arrays["force_mask"],
+    )
+    bootstrap = {
+        "grouping_basis": grouping_basis,
+        "head_force_mae_delta": bootstrap_group_mean(
+            head_delta, group_ids[retained_graphs]
+        ),
+    }
+    if "rank_ablated_force" in arrays:
+        rank_delta, rank_graphs = _per_graph_force_mae_delta(
+            reference=arrays["reference_force"],
+            full=arrays["total_force"],
+            ablated=arrays["rank_ablated_force"],
+            atom_counts=arrays["atom_counts"],
+            force_mask=arrays["force_mask"],
+        )
+        bootstrap["rank_force_mae_delta"] = bootstrap_group_mean(
+            rank_delta, group_ids[rank_graphs]
+        )
     sources = None
     if source_monopole:
         sources = summarize_electrostatic_sources(
@@ -220,6 +293,7 @@ def _evaluate_checkpoint(
             else 0.0
         ),
         "response": response,
+        "bootstrap": bootstrap,
         "sources": sources,
         "head": _head_parameter_summary(model),
     }
@@ -250,6 +324,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     data_dir = args.data_dir.resolve()
+    manifest = {}
     if args.data_manifest is not None:
         manifest = json.loads(args.data_manifest.read_text())
         if Path(manifest["processed_data_dir"]).resolve() != data_dir:
@@ -267,6 +342,9 @@ def main(argv=None) -> int:
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA evaluation requested but torch.cuda.is_available() is false")
     dataset = H5Dataset(prefix=args.split, data_dir=str(data_dir))
+    group_ids, grouping_basis = _resolve_group_ids(
+        manifest, split=args.split, structures=len(dataset)
+    )
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -285,6 +363,8 @@ def main(argv=None) -> int:
             loader=loader,
             device=device,
             log_interval=args.log_interval,
+            group_ids=group_ids,
+            grouping_basis=grouping_basis,
         )
         summaries.append(summary)
         (args.output_dir / f"{name}.response.json").write_text(
