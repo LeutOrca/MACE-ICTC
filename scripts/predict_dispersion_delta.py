@@ -63,12 +63,28 @@ def _checkpoint_architecture(checkpoint: dict, state_dict: dict, args) -> dict:
     }
 
 
+def _checkpoint_runtime_contract(checkpoint: dict) -> dict:
+    training = checkpoint.get("training_hyperparameters", {})
+    training = training if isinstance(training, dict) else {}
+    return {
+        "product_backend": str(training.get("product_backend", "ictd-bridge-u")),
+        "angular_basis": str(training.get("angular_basis", "ictd")),
+        "dtype": str(training.get("dtype", "float64")),
+        "angular_basis_folded_in_state_dict": bool(
+            training.get("angular_basis_folded_in_state_dict", False)
+        ),
+    }
+
+
 def load_model(args, h5_summary):
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     state_dict = checkpoint.get("e3trans_state_dict", checkpoint)
     training = checkpoint.get("training_hyperparameters", {})
     training = training if isinstance(training, dict) else {}
     architecture = _checkpoint_architecture(checkpoint, state_dict, args)
+    runtime = _checkpoint_runtime_contract(checkpoint)
+    architecture["runtime_contract"] = runtime
+    dtype = {"float32": torch.float32, "float64": torch.float64}[runtime["dtype"]]
     keys = checkpoint.get("atomic_energy_keys", _DEFAULT_E0_KEYS)
     values = checkpoint.get("atomic_energy_values", _DEFAULT_E0_VALUES)
     keys = [int(value) for value in (keys.detach().cpu().tolist() if torch.is_tensor(keys) else keys)]
@@ -93,12 +109,13 @@ def load_model(args, h5_summary):
         "--num-interaction", str(architecture["num_interaction"]),
         "--correlation", str(architecture["correlation"]),
         "--function-type", "bessel",
-        "--product-backend", "ictd-bridge-u",
+        "--product-backend", runtime["product_backend"],
+        "--angular-basis", runtime["angular_basis"],
         "--max-radius", str(architecture["max_radius"]),
         "--dispersion-cutoff", str(args.dispersion_cutoff),
         "--dispersion-switch-start", str(float(checkpoint.get("dispersion_switch_start", 0.0))),
-        "--dtype", "float64",
-        "--device", "cpu",
+        "--dtype", runtime["dtype"],
+        "--device", args.device,
         "--scaling", "rms_forces_scaling",
         "--long-range-boundary", h5_summary.boundary_condition,
     ]
@@ -125,9 +142,11 @@ def load_model(args, h5_summary):
     parsed = model_cli.parse_args(model_args)
     device = torch.device(args.device)
     model = build_model_from_args(
-        parsed, device, torch.float64, average_neighbors, scale, shift, keys
+        parsed, device, dtype, average_neighbors, scale, shift, keys
     )
     model.load_state_dict(state_dict, strict=True)
+    if runtime["angular_basis_folded_in_state_dict"]:
+        model.activate_e3nn_basis_from_folded_state_dict()
     model.to(device).eval()
     provenance = training.get("paired_delta_provenance")
     if isinstance(provenance, dict):
@@ -324,6 +343,7 @@ def predict(args) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict]:
         "operator_backend": args.operator_backend,
         "frames": h5_summary.num_frames,
         "architecture": architecture,
+        "runtime_contract": architecture["runtime_contract"],
         "boundary_condition": h5_summary.boundary_condition,
         "reference_settings_sha256": h5_summary.reference_settings_sha256,
     }

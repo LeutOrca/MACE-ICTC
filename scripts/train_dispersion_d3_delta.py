@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import logging
 import math
@@ -87,6 +88,35 @@ def normalize_mode(mode):
     """Keep the historical ``--mode mbd`` spelling as isotropic MBD."""
 
     return "mbd-isotropic" if mode == "mbd" else mode
+
+
+def resolve_runtime_contract(product_backend, angular_basis, dtype):
+    """Validate the paired-delta runtime and return its torch dtype."""
+
+    if product_backend == "cueq" and angular_basis != "e3nn":
+        raise ValueError("product_backend=cueq requires angular_basis=e3nn")
+    if angular_basis == "e3nn" and product_backend != "cueq":
+        raise ValueError("angular_basis=e3nn requires product_backend=cueq")
+    return {"float32": torch.float32, "float64": torch.float64}[dtype]
+
+
+def runtime_model_cli_args(product_backend, angular_basis, dtype, device):
+    """Return the model CLI fragment for the validated runtime contract."""
+
+    resolve_runtime_contract(product_backend, angular_basis, dtype)
+    return [
+        "--product-backend", product_backend,
+        "--angular-basis", angular_basis,
+        "--dtype", dtype,
+        "--device", device,
+    ]
+
+
+def _package_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def boundary_for_label_kind(label_kind):
@@ -250,6 +280,19 @@ def build_arg_parser(*, legacy_d3=False):
     ap.add_argument("--max-ell", type=int, default=2)
     ap.add_argument("--num-interaction", type=int, default=2)
     ap.add_argument("--correlation", type=int, default=3)
+    ap.add_argument(
+        "--product-backend",
+        choices=["ictd-bridge-u", "cueq"],
+        default="ictd-bridge-u",
+        help="equivariant product backend (cueq is the opt-in CUDA path)",
+    )
+    ap.add_argument(
+        "--angular-basis",
+        choices=["ictd", "e3nn"],
+        default="ictd",
+        help="internal angular basis; use e3nn with the cueq backend",
+    )
+    ap.add_argument("--dtype", choices=["float32", "float64"], default="float64")
     ap.add_argument("--max-radius", type=float, default=3.0 if legacy_d3 else 4.0)
     ap.add_argument("--dispersion-cutoff", type=float, default=8.0)
     ap.add_argument("--dispersion-switch-start", type=float, default=0.0)
@@ -284,6 +327,9 @@ def build_arg_parser(*, legacy_d3=False):
 
 def main(argv=None, *, legacy_d3=False):
     args = build_arg_parser(legacy_d3=legacy_d3).parse_args(argv)
+    dtype = resolve_runtime_contract(
+        args.product_backend, args.angular_basis, args.dtype
+    )
     args.mode = normalize_mode(args.mode)
     mode_spec = resolve_mode(args.mode, args.mbd_operator_backend)
     if args.label_kind in MBD_LABEL_KINDS:
@@ -301,7 +347,7 @@ def main(argv=None, *, legacy_d3=False):
 
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    torch.set_default_dtype(torch.float64)
+    torch.set_default_dtype(dtype)
 
     # ---- build model from backbone checkpoint (preserves architecture) ----
     ck = torch.load(args.backbone_checkpoint, map_location="cpu", weights_only=False)
@@ -346,15 +392,15 @@ def main(argv=None, *, legacy_d3=False):
         "--num-interaction", str(num_interaction),
         "--correlation", str(correlation),
         "--function-type", "bessel",
-        "--product-backend", "ictd-bridge-u",
         "--max-radius", str(max_radius),
         "--long-range-dispersion-mode", mode_spec.model_mode,
         "--dispersion-cutoff", str(args.dispersion_cutoff),
         "--dispersion-switch-start", str(args.dispersion_switch_start),
-        "--dtype", "float64",
-        "--device", "cpu",
         "--scaling", "rms_forces_scaling",
     ]
+    model_args.extend(runtime_model_cli_args(
+        args.product_backend, args.angular_basis, args.dtype, args.device
+    ))
     expected_boundary = None
     if args.label_kind in MBD_LABEL_KINDS:
         expected_boundary = boundary_for_label_kind(args.label_kind)
@@ -422,9 +468,13 @@ def main(argv=None, *, legacy_d3=False):
         scaling=m_args.scaling,
     )
     print(f"[residual] avg_num_neighbors={ann:.4f} scale={scale:.6f} shift={shift:.6f}")
-    model = _bma(m_args, device, torch.float64, ann, scale, shift, keys)
+    model = _bma(m_args, device, dtype, ann, scale, shift, keys)
     missing, unexpected = model.load_state_dict(sd, strict=False)  # dispersion head starts fresh
     validate_backbone_load_result(missing, unexpected)
+    if args.angular_basis == "e3nn" and bool(
+        th.get("angular_basis_folded_in_state_dict", False)
+    ):
+        model.activate_e3nn_basis_from_folded_state_dict()
     model.to(device)
 
     # ---- backbone-only twin (no dispersion) for residual computation ----
@@ -461,8 +511,12 @@ def main(argv=None, *, legacy_d3=False):
     mode_index = reference_model_args.index("--long-range-dispersion-mode") + 1
     reference_model_args[mode_index] = "none"
     reference_args = parser.parse_args(reference_model_args)
-    reference_model = _bma(reference_args, device, torch.float64, ann, scale, shift, keys)
+    reference_model = _bma(reference_args, device, dtype, ann, scale, shift, keys)
     reference_model.load_state_dict(sd, strict=True)
+    if args.angular_basis == "e3nn" and bool(
+        th.get("angular_basis_folded_in_state_dict", False)
+    ):
+        reference_model.activate_e3nn_basis_from_folded_state_dict()
     reference_model.to(device)
     for parameter in reference_model.parameters():
         parameter.requires_grad_(False)
@@ -611,6 +665,22 @@ def main(argv=None, *, legacy_d3=False):
         "residual_label_training": True,
         "target_mode": f"paired_{args.label_kind}_delta",
         "paired_delta_label_kind": args.label_kind,
+        "product_backend": args.product_backend,
+        "effective_product_backend": str(model.ictd_fix_product_backend),
+        "effective_product_backends": list(model.ictd_fix_effective_product_backends),
+        "angular_basis": args.angular_basis,
+        "angular_basis_folded_in_state_dict": bool(model._e3nn_folded),
+        "dtype": args.dtype,
+        "cueq_versions": {
+            "cuequivariance": _package_version("cuequivariance"),
+            "cuequivariance_torch": _package_version("cuequivariance-torch"),
+            "cuequivariance_ops_cu12": _package_version(
+                "cuequivariance-ops-cu12"
+            ),
+            "cuequivariance_ops_torch_cu12": _package_version(
+                "cuequivariance-ops-torch-cu12"
+            ),
+        },
         "dispersion_comparison_mode": args.mode,
         "mbd_operator_backend": mode_spec.operator_backend,
         "mbd_anisotropic_polarizability": mode_spec.mbd_anisotropic,

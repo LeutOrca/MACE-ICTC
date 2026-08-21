@@ -12,6 +12,8 @@ from train_dispersion_d3_delta import (  # noqa: E402
     boundary_for_label_kind,
     build_arg_parser as _build_arg_parser,
     main as _main,
+    resolve_runtime_contract,
+    runtime_model_cli_args,
     validate_required_backbone_cutoff,
     validate_backbone_load_result,
 )

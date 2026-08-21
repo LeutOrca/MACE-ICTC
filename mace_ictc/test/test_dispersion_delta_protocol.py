@@ -202,6 +202,69 @@ def test_generic_training_parser_defaults_to_four_angstrom_backbone():
     assert not args.preflight_only
 
 
+def test_paired_delta_parser_exposes_cueq_runtime_contract():
+    module = _script_module("train_dispersion_delta.py")
+    args = module.build_arg_parser().parse_args([
+        "--data-dir", "data",
+        "--backbone-checkpoint", "backbone.pth",
+        "--label-kind", "synthetic-mbd",
+        "--product-backend", "cueq",
+        "--angular-basis", "e3nn",
+        "--dtype", "float32",
+    ])
+
+    assert args.product_backend == "cueq"
+    assert args.angular_basis == "e3nn"
+    assert args.dtype == "float32"
+
+
+def test_paired_delta_runtime_contract_is_fail_closed():
+    module = _script_module("train_dispersion_delta.py")
+
+    assert module.resolve_runtime_contract("cueq", "e3nn", "float32") is torch.float32
+    assert module.resolve_runtime_contract("ictd-bridge-u", "ictd", "float64") is torch.float64
+    with pytest.raises(ValueError, match="cueq requires angular_basis=e3nn"):
+        module.resolve_runtime_contract("cueq", "ictd", "float32")
+    with pytest.raises(ValueError, match="e3nn requires product_backend=cueq"):
+        module.resolve_runtime_contract("ictd-bridge-u", "e3nn", "float32")
+
+
+def test_paired_delta_runtime_contract_propagates_to_model_cli():
+    module = _script_module("train_dispersion_delta.py")
+
+    assert module.runtime_model_cli_args("cueq", "e3nn", "float32", "cuda") == [
+        "--product-backend", "cueq",
+        "--angular-basis", "e3nn",
+        "--dtype", "float32",
+        "--device", "cuda",
+    ]
+
+
+def test_prediction_reconstructs_recorded_runtime_contract():
+    module = _script_module("predict_dispersion_delta.py")
+
+    assert module._checkpoint_runtime_contract({}) == {
+        "product_backend": "ictd-bridge-u",
+        "angular_basis": "ictd",
+        "dtype": "float64",
+        "angular_basis_folded_in_state_dict": False,
+    }
+    checkpoint = {
+        "training_hyperparameters": {
+            "product_backend": "cueq",
+            "angular_basis": "e3nn",
+            "dtype": "float32",
+            "angular_basis_folded_in_state_dict": True,
+        }
+    }
+    assert module._checkpoint_runtime_contract(checkpoint) == {
+        "product_backend": "cueq",
+        "angular_basis": "e3nn",
+        "dtype": "float32",
+        "angular_basis_folded_in_state_dict": True,
+    }
+
+
 def test_backbone_load_gate_allows_only_new_dispersion_parameters():
     module = _script_module("train_dispersion_delta.py")
 
