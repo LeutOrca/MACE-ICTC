@@ -30,9 +30,12 @@ def test_energy_parser_does_not_require_a_force_block():
  dimension x,y,z NGXF= 144 NGYF= 144 NGZF= 448
  Edisp(N=inf): -6.976474618621381
  free  energy   TOTEN  = -597.24044699 eV
+ ------------------------ aborting loop because EDIFF is reached ----------------------------------------
  General timing and accounting informations for this job:
 """
-    oszicar = " 1 F= -.59724045E+03 E0= -.59724045E+03 d E =-.100000E-08\n"
+    oszicar = """RMM:  29    -0.589105827419E+03   -0.79919E-07   -0.64810E-10   525   0.160E-04
+   1 F= -.59724045E+03 E0= -.59724045E+03 d E =-.100000E-08
+"""
 
     parsed = module.parse_vasp_energy_text(outcar, oszicar)
 
@@ -43,7 +46,27 @@ def test_energy_parser_does_not_require_a_force_block():
     assert parsed["fft_grid"] == [144, 144, 448]
     assert parsed["total_energy_eV"] == pytest.approx(-597.24044699)
     assert parsed["mbd_energy_eV"] == pytest.approx(-6.976474618621381)
+    assert parsed["last_dE_eV"] == pytest.approx(-0.79919e-7)
+    assert parsed["ediff_reached"] is True
     assert parsed["run_complete"]
+
+
+def test_energy_parser_ignores_misleading_static_f_summary_delta():
+    module = _module()
+    outcar = """vasp.6.4.1 05Apr23
+ ------------------------ aborting loop because EDIFF is reached ----------------------------------------
+ free  energy   TOTEN  = -595.10812 eV
+ General timing and accounting informations for this job:
+"""
+    oszicar = """RMM:  28    -0.589105827339E+03   -0.12740E-06   -0.36989E-09   710   0.197E-04
+RMM:  29    -0.589105827419E+03   -0.79919E-07   -0.64810E-10   525   0.160E-04
+   1 F= -.59510812E+03 E0= -.59508947E+03  d E =-.372963E-01
+"""
+
+    parsed = module.parse_vasp_energy_text(outcar, oszicar)
+
+    assert parsed["last_dE_eV"] == pytest.approx(-0.79919e-7)
+    assert parsed["ediff_reached"] is True
 
 
 def test_energy_label_is_hash_linked_and_has_no_dummy_force_or_stress(tmp_path):
@@ -84,10 +107,12 @@ Cartesian
  dimension x,y,z NGXF= 144 NGYF= 144 NGZF= 448
  Edisp(N=inf): -0.200000000000
  free  energy   TOTEN  = -10.200000000000 eV
+ ------------------------ aborting loop because EDIFF is reached ----------------------------------------
  General timing and accounting informations for this job:
 """)
     (run_dir / "OSZICAR").write_text(
-        " 1 F= -.10200000E+02 E0= -.10200000E+02 d E =-.100000E-08\n"
+        "RMM:  12 -.10200000E+02 -.100000E-08 -.100000E-09 20 .1E-04\n"
+        " 1 F= -.10200000E+02 E0= -.10200000E+02 d E =-.100000E-01\n"
     )
     from ase.io import read
     from mace_ictc.dispersion_delta import periodic_geometry_sha256

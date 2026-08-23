@@ -72,7 +72,8 @@ def parse_vasp_energy_text(outcar_text: str, oszicar_text: str) -> dict:
         outcar_text,
     )
     de_values = re.findall(
-        rf"F=\s*{_NUMBER}.*?d E\s*=\s*({_NUMBER})", oszicar_text
+        rf"(?mi)^\s*(?:DAV|RMM|CG|DIA)\s*:\s*\d+\s+{_NUMBER}\s+({_NUMBER})",
+        oszicar_text,
     )
     if not version or not energies:
         raise ValueError("VASP version or total energy is missing")
@@ -84,6 +85,7 @@ def parse_vasp_energy_text(outcar_text: str, oszicar_text: str) -> dict:
         "total_energy_eV": float(energies[-1]),
         "mbd_energy_eV": float(edisp_values[-1]) if edisp_values else None,
         "last_dE_eV": float(de_values[-1]) if de_values else None,
+        "ediff_reached": "aborting loop because EDIFF is reached" in outcar_text,
         "run_complete": "General timing and accounting informations" in outcar_text,
         "fft_grid": [int(value) for value in fft_values[-1]] if fft_values else None,
         "pd_failure_signature": "d_lr(pp)<=0" in outcar_text,
@@ -184,7 +186,8 @@ def parse_energy_label(run_dir: Path) -> dict:
 
     ediff = float(incar.get("EDIFF", "1e-5"))
     electronic_converged = bool(
-        parsed["last_dE_eV"] is not None
+        parsed["ediff_reached"]
+        and parsed["last_dE_eV"] is not None
         and abs(float(parsed["last_dE_eV"])) <= ediff
     )
     settings_valid = bool(
@@ -251,6 +254,7 @@ def parse_energy_label(run_dir: Path) -> dict:
         "lscsgrad": parsed["lscsgrad"],
         "fft_grid": parsed["fft_grid"],
         "electronic_converged": electronic_converged,
+        "ediff_reached": parsed["ediff_reached"],
         "run_complete": parsed["run_complete"],
         "pd_guard_triggered": int(parsed["pd_failure_signature"]),
         "total_energy_eV": parsed["total_energy_eV"],
