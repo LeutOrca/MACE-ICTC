@@ -178,8 +178,9 @@ def parse_energy_label(run_dir: Path) -> dict:
     try:
         ismear = int(incar["ISMEAR"])
         sigma_eV = float(incar["SIGMA"])
+        encut_eV = float(incar["ENCUT"])
     except (KeyError, ValueError) as error:
-        raise ValueError("INCAR must contain numeric ISMEAR and SIGMA") from error
+        raise ValueError("INCAR must contain numeric ENCUT, ISMEAR, and SIGMA") from error
     atoms = read(run_dir / "POSCAR")
     geometry_hash = periodic_geometry_sha256(
         atoms.positions, atoms.numbers, atoms.cell.array, atoms.pbc
@@ -213,6 +214,15 @@ def parse_energy_label(run_dir: Path) -> dict:
                 float(metadata["sigma_eV"]),
                 rel_tol=0.0,
                 abs_tol=1.0e-12,
+            )
+        )
+        and (
+            "encut_eV" not in metadata
+            or math.isclose(
+                encut_eV,
+                float(metadata["encut_eV"]),
+                rel_tol=0.0,
+                abs_tol=1.0e-9,
             )
         )
     )
@@ -264,6 +274,7 @@ def parse_energy_label(run_dir: Path) -> dict:
         "kpoint_shift": kpoints["shift"],
         "ismear": ismear,
         "sigma_eV": sigma_eV,
+        "encut_eV": encut_eV,
         "input_sha256": input_sha256,
         "run_manifest_sha256": sha256(metadata_path),
         "outcar_sha256": sha256(outcar),
