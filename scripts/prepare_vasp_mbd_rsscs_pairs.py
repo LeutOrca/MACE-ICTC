@@ -7,6 +7,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import re
 import shutil
 from datetime import datetime, timezone
@@ -115,6 +116,25 @@ def apply_explicit_fft_grid(incar: str, grid: tuple[int, int, int] | None) -> st
     return result
 
 
+def apply_common_numeric_overrides(
+    incar: str,
+    *,
+    ediff: float | None,
+    lreal: str | None,
+) -> str:
+    result = incar
+    if ediff is not None:
+        if not math.isfinite(ediff) or ediff <= 0.0:
+            raise ValueError("EDIFF override must be finite and positive")
+        result = _set_tag(result, "EDIFF", f"{ediff:.12g}")
+    if lreal is not None:
+        values = {"auto": "Auto", "false": ".FALSE."}
+        if lreal not in values:
+            raise ValueError(f"unsupported LREAL override {lreal!r}")
+        result = _set_tag(result, "LREAL", values[lreal])
+    return result
+
+
 def canonical_kpoints(text: str) -> str:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) < 5 or lines[1] != "0" or lines[2].lower() != "gamma":
@@ -212,6 +232,8 @@ def prepare_pairs(
     convergence_meshes: tuple[int, ...],
     production_mesh: int | None,
     fft_grid: tuple[int, int, int] | None,
+    ediff: float | None = None,
+    lreal: str | None = None,
 ) -> dict:
     if output_root.exists() and any(output_root.iterdir()):
         raise FileExistsError(f"refusing to overwrite non-empty output: {output_root}")
@@ -242,8 +264,10 @@ def prepare_pairs(
         required = [source_run / filename for filename in ("INCAR", "POSCAR", "POTCAR")]
         if not all(path.is_file() for path in required):
             raise FileNotFoundError(f"incomplete existing PBE input for {name}")
-        source_incar = apply_explicit_fft_grid(
-            (source_run / "INCAR").read_text(), fft_grid
+        source_incar = apply_common_numeric_overrides(
+            apply_explicit_fft_grid((source_run / "INCAR").read_text(), fft_grid),
+            ediff=ediff,
+            lreal=lreal,
         )
         pbe_incar = build_method_incar(source_incar, "pbe")
         mbd_incar = build_method_incar(source_incar, "mbd-rsscs")
@@ -302,6 +326,7 @@ def prepare_pairs(
             "periodic_geometry_sha256": geometry_hash,
             "common_settings_sha256": settings_hash,
             "requested_fft_grid": list(fft_grid) if fft_grid is not None else None,
+            "common_numeric_overrides": {"ediff": ediff, "lreal": lreal},
             "existing_pbe_result": str(source_result),
             "existing_pbe_result_sha256": sha256(source_result) if source_result.is_file() else None,
             "existing_pbe_reuse_eligible": reuse,
@@ -333,6 +358,7 @@ def prepare_pairs(
             "dense_fft_grid_required": True,
         },
         "requested_fft_grid": list(fft_grid) if fft_grid is not None else None,
+        "common_numeric_overrides": {"ediff": ediff, "lreal": lreal},
         "pairs": records,
         "tasks": tasks,
     }
@@ -358,6 +384,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=parse_fft_grid,
         help="explicit converged fine FFT grid as NGXF,NGYF,NGZF; required for --scope full",
     )
+    parser.add_argument("--ediff", type=float)
+    parser.add_argument("--lreal", choices=("auto", "false"))
     return parser
 
 
@@ -373,6 +401,8 @@ def main(argv=None) -> None:
         convergence_meshes=meshes,
         production_mesh=args.production_mesh,
         fft_grid=args.fft_grid,
+        ediff=args.ediff,
+        lreal=args.lreal,
     )
     print(json.dumps({
         "output_root": manifest["output_root"],

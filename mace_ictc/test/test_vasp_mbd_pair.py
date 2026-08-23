@@ -61,6 +61,24 @@ def test_explicit_fft_grid_is_common_to_pbe_and_mbd_inputs():
     assert module.canonical_common_incar(pbe) == module.canonical_common_incar(mbd)
 
 
+def test_common_numeric_overrides_are_shared_by_pbe_and_mbd():
+    module = _script_module("prepare_vasp_mbd_rsscs_pairs.py")
+    source = "PREC = Accurate\nEDIFF = 1E-5\nLREAL = Auto\nIVDW = 0\n"
+
+    updated = module.apply_common_numeric_overrides(
+        source,
+        ediff=None,
+        lreal="false",
+    )
+    pbe = module.build_method_incar(updated, "pbe")
+    mbd = module.build_method_incar(updated, "mbd-rsscs")
+
+    assert "EDIFF = 1E-5" in pbe
+    assert "LREAL = .FALSE." in pbe
+    assert "LREAL = .FALSE." in mbd
+    assert module.canonical_common_incar(pbe) == module.canonical_common_incar(mbd)
+
+
 def test_kpoint_reuse_audit_ignores_comment_only_differences():
     module = _script_module("prepare_vasp_mbd_rsscs_pairs.py")
     existing = "Gamma-point only\n0\nGamma\n1 1 1\n0 0 0\n"
