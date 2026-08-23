@@ -116,16 +116,15 @@ def run_short_trajectory(
     temperature_K: int,
     seed: int,
     device: torch.device,
-    warmup_steps: int = 1000,
     num_frames: int = 50,
-    sample_every: int = 50,
+    burst_steps: int = 20,
     timestep_fs: float = 0.5,
     friction_per_fs: float = 0.01,
 ) -> dict:
     if temperature_K not in TEMPERATURE_SEEDS or seed != TEMPERATURE_SEEDS[temperature_K]:
         raise ValueError("temperature/seed must use the frozen 100/300/500 K contract")
-    if (warmup_steps, num_frames, sample_every, timestep_fs) != (1000, 50, 50, 0.5):
-        raise ValueError("trajectory sampling contract is frozen at 1000 + 50x50 steps, 0.5 fs")
+    if (num_frames, burst_steps, timestep_fs) != (50, 20, 0.5):
+        raise ValueError("trajectory sampling contract is frozen at 50 independent 20-step bursts")
     output_root = Path(output_root).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     trajectory_path = output_root / f"trajectory_{temperature_K}K.extxyz"
@@ -134,46 +133,53 @@ def run_short_trajectory(
         raise FileExistsError(f"refusing to overwrite trajectory family {temperature_K} K")
     checkpoint = Path(checkpoint).resolve()
     data_dir = Path(data_dir).resolve()
-    rng = np.random.default_rng(seed)
-    atoms = build_ideal_ab_supercell()
-    lower_mask = atoms.positions[:, 2] < np.median(atoms.positions[:, 2])
-    upper_mask = ~lower_mask
-    lower_target_z = float(atoms.positions[lower_mask, 2].mean())
-    upper_target_z = float(atoms.positions[upper_mask, 2].mean())
-    atoms.calc = _load_short_range_calculator(checkpoint, data_dir, device)
-    MaxwellBoltzmannDistribution(
-        atoms, temperature_K=temperature_K, force_temp=True, rng=rng
-    )
-    Stationary(atoms, preserve_temperature=True)
-    dyn = Langevin(
-        atoms,
-        timestep_fs * units.fs,
-        temperature_K=temperature_K,
-        friction=friction_per_fs / units.fs,
-        rng=rng,
-    )
-
-    def maintain_layer_centers():
-        recenter_layers(
-            atoms,
-            lower_mask,
-            upper_mask,
-            lower_target_z=lower_target_z,
-            upper_target_z=upper_target_z,
-        )
-
-    dyn.attach(maintain_layer_centers, interval=1)
-    initial_energy = float(atoms.get_potential_energy())
-    initial_forces = np.asarray(atoms.get_forces())
-    if not math.isfinite(initial_energy) or not np.isfinite(initial_forces).all():
-        raise RuntimeError("non-finite initial short-range prediction")
-    dyn.run(warmup_steps)
+    calculator = _load_short_range_calculator(checkpoint, data_dir, device)
     frames = []
     frame_records = []
     geometry_hashes = set()
-    family_id = f"short-range-nvt-{temperature_K}K-seed{seed}"
+    family_id = f"short-range-nvt-bursts-{temperature_K}K-seed{seed}"
+    initial_energy = None
+    initial_max_force = None
     for frame_index in range(num_frames):
-        dyn.run(sample_every)
+        burst_seed = seed + frame_index
+        rng = np.random.default_rng(burst_seed)
+        atoms = build_ideal_ab_supercell()
+        lower_mask = atoms.positions[:, 2] < np.median(atoms.positions[:, 2])
+        upper_mask = ~lower_mask
+        lower_target_z = float(atoms.positions[lower_mask, 2].mean())
+        upper_target_z = float(atoms.positions[upper_mask, 2].mean())
+        atoms.calc = calculator
+        MaxwellBoltzmannDistribution(
+            atoms, temperature_K=temperature_K, force_temp=True, rng=rng
+        )
+        Stationary(atoms, preserve_temperature=True)
+        dyn = Langevin(
+            atoms,
+            timestep_fs * units.fs,
+            temperature_K=temperature_K,
+            friction=friction_per_fs / units.fs,
+            rng=rng,
+            fixcm=False,
+        )
+
+        def maintain_layer_centers():
+            recenter_layers(
+                atoms,
+                lower_mask,
+                upper_mask,
+                lower_target_z=lower_target_z,
+                upper_target_z=upper_target_z,
+            )
+
+        dyn.attach(maintain_layer_centers, interval=1)
+        burst_initial_energy = float(atoms.get_potential_energy())
+        burst_initial_forces = np.asarray(atoms.get_forces())
+        if not math.isfinite(burst_initial_energy) or not np.isfinite(burst_initial_forces).all():
+            raise RuntimeError(f"non-finite initial state for burst {frame_index}")
+        if initial_energy is None:
+            initial_energy = burst_initial_energy
+            initial_max_force = float(np.abs(burst_initial_forces).max())
+        dyn.run(burst_steps)
         energy_eV = float(atoms.get_potential_energy())
         forces_eV_A = np.asarray(atoms.get_forces())
         instantaneous_temperature_K = float(atoms.get_temperature())
@@ -185,12 +191,14 @@ def run_short_trajectory(
             raise RuntimeError(f"non-finite trajectory state at frame {frame_index}")
         frame = atoms.copy()
         frame.calc = None
-        step = warmup_steps + (frame_index + 1) * sample_every
+        step = burst_steps
         frame.info.update(
             temperature_target_K=temperature_K,
             temperature_instantaneous_K=instantaneous_temperature_K,
             trajectory_seed=seed,
             trajectory_step=step,
+            trajectory_burst_index=frame_index,
+            trajectory_burst_seed=burst_seed,
             timestep_fs=timestep_fs,
             family_id=family_id,
             source_model="graphene-short-range-model_sr",
@@ -211,6 +219,7 @@ def run_short_trajectory(
         frame_records.append({
             "frame_index": frame_index,
             "trajectory_step": step,
+            "trajectory_burst_seed": burst_seed,
             "periodic_geometry_sha256": geometry_hash,
             "temperature_instantaneous_K": instantaneous_temperature_K,
             "energy_eV": energy_eV,
@@ -218,7 +227,7 @@ def run_short_trajectory(
         })
     write(trajectory_path, frames, format="extxyz")
     summary = {
-        "schema": "mace-ictc-graphene-short-trajectory-v1",
+        "schema": "mace-ictc-graphene-short-trajectory-v2",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "temperature_K": temperature_K,
         "seed": seed,
@@ -229,13 +238,13 @@ def run_short_trajectory(
         "training_data_dir": str(data_dir),
         "training_h5_sha256": sha256(data_dir / "processed_train.h5"),
         "unit_conversion_kcal_mol_to_eV": KCAL_MOL_TO_EV,
-        "warmup_steps": warmup_steps,
         "num_frames": num_frames,
-        "sample_every": sample_every,
+        "sampling_contract": "50 independent 20-step NVT bursts",
+        "burst_steps": burst_steps,
         "timestep_fs": timestep_fs,
         "friction_per_fs": friction_per_fs,
         "initial_energy_eV": initial_energy,
-        "initial_max_abs_force_eV_A": float(np.abs(initial_forces).max()),
+        "initial_max_abs_force_eV_A": initial_max_force,
         "trajectory_file": str(trajectory_path),
         "trajectory_sha256": sha256(trajectory_path),
         "frames": frame_records,

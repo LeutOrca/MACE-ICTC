@@ -40,6 +40,8 @@ def audit_trajectory_families(
         temperatures = []
         max_forces = []
         steps = []
+        burst_indices = []
+        burst_seeds = []
         family_ids = set()
         for frame_index, atoms in enumerate(frames):
             if len(atoms) != expected_num_atoms or not np.all(atoms.numbers == 6):
@@ -56,6 +58,8 @@ def audit_trajectory_families(
                 errors.append(f"{temperature_K} K frame {frame_index} exposes a stress label")
             family_ids.add(atoms.info.get("family_id"))
             steps.append(atoms.info.get("trajectory_step"))
+            burst_indices.append(atoms.info.get("trajectory_burst_index"))
+            burst_seeds.append(atoms.info.get("trajectory_burst_seed"))
             instantaneous = float(atoms.info.get("temperature_instantaneous_K", float("nan")))
             temperatures.append(instantaneous)
             if "max_abs_force_eV_A" in atoms.info:
@@ -75,12 +79,20 @@ def audit_trajectory_families(
             if geometry_hash in hashes:
                 errors.append(f"duplicate geometry: {temperature_K} K frame {frame_index}")
             hashes.add(geometry_hash)
-        expected_family = f"short-range-nvt-{temperature_K}K-seed{EXPECTED_SEEDS[temperature_K]}"
+        expected_family = (
+            f"short-range-nvt-bursts-{temperature_K}K-seed{EXPECTED_SEEDS[temperature_K]}"
+        )
         if family_ids != {expected_family}:
             errors.append(f"{temperature_K} K family id mismatch: {sorted(str(x) for x in family_ids)}")
-        expected_steps = [1000 + 50 * (index + 1) for index in range(expected_frames_per_family)]
-        if steps != expected_steps:
-            errors.append(f"{temperature_K} K trajectory steps are not the frozen sampling sequence")
+        if steps != [20] * expected_frames_per_family:
+            errors.append(f"{temperature_K} K burst lengths are not the frozen 20-step sequence")
+        if burst_indices != list(range(expected_frames_per_family)):
+            errors.append(f"{temperature_K} K burst indices are not complete and ordered")
+        expected_burst_seeds = [
+            EXPECTED_SEEDS[temperature_K] + index for index in range(expected_frames_per_family)
+        ]
+        if burst_seeds != expected_burst_seeds:
+            errors.append(f"{temperature_K} K burst seeds are not the frozen sequence")
         mean_temperature = float(np.mean(temperatures))
         if not np.isfinite(temperatures).all():
             errors.append(f"{temperature_K} K contains a non-finite sampled temperature")
@@ -102,7 +114,7 @@ def audit_trajectory_families(
     if len(hashes) != expected_total:
         errors.append(f"unique geometry count {len(hashes)} != {expected_total}")
     return {
-        "schema": "mace-ictc-graphene-short-trajectories-gate-v1",
+        "schema": "mace-ictc-graphene-short-trajectories-gate-v2",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "artifact_valid": not errors,
         "artifact_errors": errors,
@@ -110,6 +122,7 @@ def audit_trajectory_families(
         "expected_temperatures_K": EXPECTED_TEMPERATURES,
         "expected_frames_per_family": expected_frames_per_family,
         "expected_num_atoms": expected_num_atoms,
+        "sampling_contract": "50 independent 20-step NVT bursts",
         "total_frames": sum(len(frames) for frames in families.values()),
         "unique_geometry_count": len(hashes),
         "families": rows,

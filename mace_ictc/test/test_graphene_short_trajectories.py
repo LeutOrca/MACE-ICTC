@@ -77,8 +77,10 @@ def _frames(temp: int, seed: int, count: int = 50):
             temperature_target_K=temp,
             temperature_instantaneous_K=float(temp),
             trajectory_seed=seed,
-            trajectory_step=1000 + 50 * (index + 1),
-            family_id=f"short-range-nvt-{temp}K-seed{seed}",
+            trajectory_step=20,
+            trajectory_burst_index=index,
+            trajectory_burst_seed=seed + index,
+            family_id=f"short-range-nvt-bursts-{temp}K-seed{seed}",
             max_abs_force_eV_A=1.0,
             force_label_available=False,
             stress_label_available=False,
@@ -98,6 +100,7 @@ def test_trajectory_gate_requires_three_unique_50_frame_families():
     assert result["pass"] is True
     assert result["total_frames"] == 150
     assert result["unique_geometry_count"] == 150
+    assert result["sampling_contract"] == "50 independent 20-step NVT bursts"
 
 
 def test_trajectory_gate_fails_closed_on_duplicate_geometry():
