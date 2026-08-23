@@ -76,6 +76,8 @@ def test_energy_label_is_hash_linked_and_has_no_dummy_force_or_stress(tmp_path):
     (run_dir / "INCAR").write_text("""PREC = Accurate
 ENCUT = 500
 EDIFF = 1e-7
+ISMEAR = 0
+SIGMA = 0.05
 IVDW = 202
 NSW = 0
 IBRION = -1
@@ -130,6 +132,8 @@ Cartesian
             atoms.positions, atoms.numbers, atoms.cell.array, atoms.pbc
         ),
         "kmesh": [1, 1, 1],
+        "ismear": 0,
+        "sigma_eV": 0.05,
         "num_atoms": 2,
         "input_sha256": {
             name: _sha256(run_dir / name)
@@ -151,6 +155,8 @@ Cartesian
     assert result["mbd_energy_eV_per_atom"] == pytest.approx(-0.1)
     assert result["kmesh"] == [1, 1, 1]
     assert result["kpoint_shift"] == [0, 0, 0]
+    assert result["ismear"] == 0
+    assert result["sigma_eV"] == pytest.approx(0.05)
     assert result["reference_parity_available"] is True
     assert result["reference_parity_pass"] is True
 

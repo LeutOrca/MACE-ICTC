@@ -175,6 +175,11 @@ def parse_energy_label(run_dir: Path) -> dict:
     )
     incar = _parse_incar(run_dir / "INCAR")
     kpoints = parse_kpoints(run_dir / "KPOINTS")
+    try:
+        ismear = int(incar["ISMEAR"])
+        sigma_eV = float(incar["SIGMA"])
+    except (KeyError, ValueError) as error:
+        raise ValueError("INCAR must contain numeric ISMEAR and SIGMA") from error
     atoms = read(run_dir / "POSCAR")
     geometry_hash = periodic_geometry_sha256(
         atoms.positions, atoms.numbers, atoms.cell.array, atoms.pbc
@@ -197,6 +202,19 @@ def parse_energy_label(run_dir: Path) -> dict:
         and incar.get("IBRION") == "-1"
         and math.isclose(float(incar.get("VDW_SR", "nan")), 0.83, abs_tol=1.0e-12)
         and kpoints["mesh"] == list(metadata["kmesh"])
+        and (
+            "ismear" not in metadata
+            or ismear == int(metadata["ismear"])
+        )
+        and (
+            "sigma_eV" not in metadata
+            or math.isclose(
+                sigma_eV,
+                float(metadata["sigma_eV"]),
+                rel_tol=0.0,
+                abs_tol=1.0e-12,
+            )
+        )
     )
     energies_finite = bool(
         math.isfinite(parsed["total_energy_eV"])
@@ -244,6 +262,8 @@ def parse_energy_label(run_dir: Path) -> dict:
         "kmesh": kpoints["mesh"],
         "kpoint_scheme": kpoints["scheme"],
         "kpoint_shift": kpoints["shift"],
+        "ismear": ismear,
+        "sigma_eV": sigma_eV,
         "input_sha256": input_sha256,
         "run_manifest_sha256": sha256(metadata_path),
         "outcar_sha256": sha256(outcar),
