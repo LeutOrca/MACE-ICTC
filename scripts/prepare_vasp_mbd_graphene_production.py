@@ -342,10 +342,13 @@ def _validate_source(source_run: Path) -> dict:
             raise ValueError(f"source input hash mismatch for {name}")
     incar = _parse_incar(source_run / "INCAR")
     required = {"IVDW": "202", "LSCSGRAD": "FALSE", "NSW": "0", "IBRION": "-1",
-                "ISMEAR": "0", "SIGMA": "0.10", "ENCUT": "400", "EDIFF": "1E-06", "LREAL": "FALSE"}
+                "ISMEAR": "0", "LREAL": "FALSE"}
     for key, expected in required.items():
         if incar.get(key) != expected:
             raise ValueError(f"selected source requires {key}={expected}")
+    for key, expected in {"SIGMA": 0.10, "ENCUT": 400.0, "EDIFF": 1.0e-6}.items():
+        if not math.isclose(float(incar.get(key, "nan")), expected, rel_tol=0.0, abs_tol=1.0e-15):
+            raise ValueError(f"selected source requires numeric {key}={expected:g}")
     return metadata
 
 
