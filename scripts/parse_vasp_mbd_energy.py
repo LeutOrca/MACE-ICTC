@@ -101,6 +101,25 @@ def _parse_incar(path: Path) -> dict[str, str]:
     return values
 
 
+def parse_kpoints(path: Path) -> dict:
+    lines = [line.strip() for line in path.read_text().splitlines()]
+    if len(lines) < 5 or lines[1] != "0":
+        raise ValueError("KPOINTS must use an automatic mesh")
+    scheme = lines[2]
+    if scheme.lower() != "gamma":
+        raise ValueError("KPOINTS must use a Gamma-centered mesh")
+    try:
+        mesh = [int(value) for value in lines[3].split()]
+        shift = [int(value) for value in lines[4].split()]
+    except ValueError as error:
+        raise ValueError("KPOINTS mesh or shift is not integral") from error
+    if len(mesh) != 3 or any(value <= 0 for value in mesh):
+        raise ValueError("KPOINTS mesh must contain three positive integers")
+    if len(shift) != 3 or shift != [0, 0, 0]:
+        raise ValueError("KPOINTS shift must be explicitly zero")
+    return {"scheme": "Gamma", "mesh": mesh, "shift": shift}
+
+
 def _audit_inputs(run_dir: Path, metadata: dict) -> dict[str, str]:
     actual = {}
     for filename, expected in metadata["input_sha256"].items():
@@ -113,6 +132,29 @@ def _audit_inputs(run_dir: Path, metadata: dict) -> dict[str, str]:
                 f"{filename} changed after staging: {actual[filename]} != {expected}"
             )
     return actual
+
+
+def reference_parity(
+    reference: float | None,
+    mbd_energy: float,
+    num_atoms: int,
+    tolerance: float,
+) -> dict:
+    if reference is None:
+        return {
+            "available": False,
+            "delta_eV": None,
+            "abs_delta_eV_per_atom": None,
+            "pass": None,
+        }
+    delta = float(mbd_energy - float(reference))
+    delta_per_atom = abs(delta) / num_atoms
+    return {
+        "available": True,
+        "delta_eV": delta,
+        "abs_delta_eV_per_atom": delta_per_atom,
+        "pass": delta_per_atom <= tolerance,
+    }
 
 
 def parse_energy_label(run_dir: Path) -> dict:
@@ -130,6 +172,7 @@ def parse_energy_label(run_dir: Path) -> dict:
         outcar.read_text(errors="replace"), oszicar.read_text(errors="replace")
     )
     incar = _parse_incar(run_dir / "INCAR")
+    kpoints = parse_kpoints(run_dir / "KPOINTS")
     atoms = read(run_dir / "POSCAR")
     geometry_hash = periodic_geometry_sha256(
         atoms.positions, atoms.numbers, atoms.cell.array, atoms.pbc
@@ -150,6 +193,7 @@ def parse_energy_label(run_dir: Path) -> dict:
         and incar.get("NSW") == "0"
         and incar.get("IBRION") == "-1"
         and math.isclose(float(incar.get("VDW_SR", "nan")), 0.83, abs_tol=1.0e-12)
+        and kpoints["mesh"] == list(metadata["kmesh"])
     )
     energies_finite = bool(
         math.isfinite(parsed["total_energy_eV"])
@@ -173,16 +217,11 @@ def parse_energy_label(run_dir: Path) -> dict:
     num_atoms = len(atoms)
     reference = metadata.get("reference_mbd_energy_eV")
     tolerance = float(metadata.get("parity_tolerance_eV_per_atom", 1.0e-5))
-    parity_delta = (
-        float(parsed["mbd_energy_eV"] - float(reference))
-        if reference is not None and parsed["mbd_energy_eV"] is not None
-        else None
-    )
-    parity_delta_per_atom = (
-        abs(parity_delta) / num_atoms if parity_delta is not None else None
-    )
-    parity_pass = bool(
-        parity_delta_per_atom is not None and parity_delta_per_atom <= tolerance
+    parity = reference_parity(
+        reference,
+        float(parsed["mbd_energy_eV"]),
+        num_atoms,
+        tolerance,
     )
     return {
         "schema": "mace-ictc-vasp-mbd-energy-label-v1",
@@ -199,7 +238,9 @@ def parse_energy_label(run_dir: Path) -> dict:
         "positions_A": atoms.positions.tolist(),
         "cell_A": atoms.cell.array.tolist(),
         "pbc": atoms.pbc.tolist(),
-        "kmesh": metadata["kmesh"],
+        "kmesh": kpoints["mesh"],
+        "kpoint_scheme": kpoints["scheme"],
+        "kpoint_shift": kpoints["shift"],
         "input_sha256": input_sha256,
         "run_manifest_sha256": sha256(metadata_path),
         "outcar_sha256": sha256(outcar),
@@ -218,10 +259,11 @@ def parse_energy_label(run_dir: Path) -> dict:
         "force_label_available": False,
         "stress_label_available": False,
         "reference_mbd_energy_eV": reference,
-        "reference_parity_delta_eV": parity_delta,
-        "reference_parity_abs_delta_eV_per_atom": parity_delta_per_atom,
+        "reference_parity_available": parity["available"],
+        "reference_parity_delta_eV": parity["delta_eV"],
+        "reference_parity_abs_delta_eV_per_atom": parity["abs_delta_eV_per_atom"],
         "reference_parity_tolerance_eV_per_atom": tolerance,
-        "reference_parity_pass": parity_pass,
+        "reference_parity_pass": parity["pass"],
     }
 
 

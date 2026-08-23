@@ -124,6 +124,9 @@ Cartesian
     assert "forces_eV_A" not in result
     assert "stress_eV_A3" not in result
     assert result["mbd_energy_eV_per_atom"] == pytest.approx(-0.1)
+    assert result["kmesh"] == [1, 1, 1]
+    assert result["kpoint_shift"] == [0, 0, 0]
+    assert result["reference_parity_available"] is True
     assert result["reference_parity_pass"] is True
 
 
@@ -135,3 +138,27 @@ def test_energy_artifact_validity_is_separate_from_reference_parity(tmp_path):
     }
 
     assert module.artifact_exit_code(payload) == 0
+
+
+def test_energy_label_without_reference_reports_parity_as_unavailable():
+    module = _module()
+    assert module.reference_parity(None, -0.2, 2, 1.0e-5) == {
+        "available": False,
+        "delta_eV": None,
+        "abs_delta_eV_per_atom": None,
+        "pass": None,
+    }
+
+
+def test_kpoint_metadata_must_match_gamma_centered_input(tmp_path):
+    module = _module()
+    path = tmp_path / "KPOINTS"
+    path.write_text("Graphene Gamma-centered 3x3x1\n0\nGamma\n3 3 1\n0 0 0\n")
+
+    parsed = module.parse_kpoints(path)
+
+    assert parsed == {
+        "scheme": "Gamma",
+        "mesh": [3, 3, 1],
+        "shift": [0, 0, 0],
+    }
