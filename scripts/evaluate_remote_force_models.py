@@ -63,6 +63,25 @@ def load_reference_energies(path: Path) -> dict[str, float]:
         }
 
 
+def load_monitored_state_dict(model: torch.nn.Module, state_dict: dict) -> None:
+    """Load old monitored checkpoints without hiding architecture mismatches.
+
+    Checkpoints created before energy scale/shift became persistent buffers do
+    not carry those two keys.  The monitored builder reconstructs their values
+    from the frozen training dataset immediately before this call.  No other
+    missing or unexpected key is accepted.
+    """
+    result = model.load_state_dict(state_dict, strict=False)
+    allowed_missing = {"energy_output_scale", "energy_output_shift"}
+    missing = set(result.missing_keys)
+    unexpected = set(result.unexpected_keys)
+    if unexpected or not missing.issubset(allowed_missing):
+        raise RuntimeError(
+            "unsupported checkpoint mismatch: "
+            f"missing={sorted(missing)} unexpected={sorted(unexpected)}"
+        )
+
+
 def load_calculator(
     model_name: str,
     checkpoint_path: Path,
@@ -158,7 +177,7 @@ def load_calculator(
         keys,
     )
     state_dict, state_source = get_checkpoint_e3_state_dict(checkpoint)
-    model.load_state_dict(state_dict, strict=True)
+    load_monitored_state_dict(model, state_dict)
     print(
         f"Loaded {model_name}: state={state_source} "
         f"avg_num_neighbors={avg_num_neighbors:.6f} "
