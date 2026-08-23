@@ -191,6 +191,7 @@ def parse_energy_label(run_dir: Path) -> dict:
         raise ValueError("POSCAR atom count no longer matches RUN.json")
 
     ediff = float(incar.get("EDIFF", "1e-5"))
+    lreal = _parse_bool(incar.get("LREAL"))
     electronic_converged = bool(
         parsed["ediff_reached"]
         and parsed["last_dE_eV"] is not None
@@ -225,6 +226,16 @@ def parse_energy_label(run_dir: Path) -> dict:
                 abs_tol=1.0e-9,
             )
         )
+        and (
+            "ediff_eV" not in metadata
+            or math.isclose(
+                ediff,
+                float(metadata["ediff_eV"]),
+                rel_tol=0.0,
+                abs_tol=1.0e-15,
+            )
+        )
+        and ("lreal" not in metadata or lreal is metadata["lreal"])
     )
     energies_finite = bool(
         math.isfinite(parsed["total_energy_eV"])
@@ -275,6 +286,8 @@ def parse_energy_label(run_dir: Path) -> dict:
         "ismear": ismear,
         "sigma_eV": sigma_eV,
         "encut_eV": encut_eV,
+        "ediff_eV": ediff,
+        "lreal": lreal,
         "input_sha256": input_sha256,
         "run_manifest_sha256": sha256(metadata_path),
         "outcar_sha256": sha256(outcar),

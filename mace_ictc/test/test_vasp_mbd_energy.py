@@ -135,6 +135,8 @@ Cartesian
         "ismear": 0,
         "sigma_eV": 0.05,
         "encut_eV": 500.0,
+        "ediff_eV": 1.0e-7,
+        "lreal": False,
         "num_atoms": 2,
         "input_sha256": {
             name: _sha256(run_dir / name)
@@ -159,6 +161,8 @@ Cartesian
     assert result["ismear"] == 0
     assert result["sigma_eV"] == pytest.approx(0.05)
     assert result["encut_eV"] == pytest.approx(500.0)
+    assert result["ediff_eV"] == pytest.approx(1.0e-7)
+    assert result["lreal"] is False
     assert result["reference_parity_available"] is True
     assert result["reference_parity_pass"] is True
 
