@@ -131,6 +131,7 @@ def _prepare_case(
             != method_payloads["mbd-rsscs"]["input_sha256"][name]
         ):
             raise ValueError(f"paired {name} files are not byte-identical")
+    serialized_atoms = read(pair_dir / "pbe" / "POSCAR")
     record = copy.deepcopy(base_record)
     record.update(
         {
@@ -138,10 +139,10 @@ def _prepare_case(
             "name": case_name,
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "periodic_geometry_sha256": periodic_geometry_sha256(
-                displaced.positions,
-                displaced.numbers,
-                displaced.cell.array,
-                displaced.pbc,
+                serialized_atoms.positions,
+                serialized_atoms.numbers,
+                serialized_atoms.cell.array,
+                serialized_atoms.pbc,
             ),
             "existing_pbe_result": None,
             "existing_pbe_result_sha256": None,
