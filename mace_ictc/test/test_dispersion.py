@@ -1427,7 +1427,12 @@ def test_model_complete_long_range_smoke():
                 m.energy_scale.fill_(0.1)  # activate the reciprocal term (inits to 0)
 
     torch.manual_seed(1)
-    L = 8.0
+    # Keep the cell face strictly away from the 8 A dispersion cutoff.  With
+    # L == cutoff the six periodic self-images lie exactly on the hard cutoff;
+    # a rigid rotation can move their computed norms by a few ulps and change
+    # the edge set, which tests cutoff-boundary convention rather than rotational
+    # invariance of the model.
+    L = 10.0
     cell = (torch.eye(3, dtype=torch.float64) * L).reshape(1, 3, 3)
     A = torch.tensor([1, 6, 7, 8, 1, 6, 7, 8])
     n = A.numel()
@@ -1442,7 +1447,16 @@ def test_model_complete_long_range_smoke():
     assert torch.isfinite(force).all() and force.abs().sum() > 0, "bad force"
 
     R = _random_rotation(torch.float64)
-    e_r = model(pos0 @ R.T, A, batch, es, ed, sh, (cell[0] @ R.T).reshape(1, 3, 3)).sum()
+    pos_r = pos0 @ R.T
+    cell_r = (cell[0] @ R.T).reshape(1, 3, 3)
+    es_r, ed_r, sh_r = _neighbor_list(pos_r, cell_r[0], r_max=4.5)
+    assert torch.equal(es, es_r) and torch.equal(ed, ed_r) and torch.equal(sh, sh_r)
+
+    disp_edges = dispersion_neighbor_list(pos0, batch, cell, model.dispersion_cutoff, pbc=True)
+    disp_edges_r = dispersion_neighbor_list(pos_r, batch, cell_r, model.dispersion_cutoff, pbc=True)
+    assert all(torch.equal(a, b) for a, b in zip(disp_edges, disp_edges_r))
+
+    e_r = model(pos_r, A, batch, es_r, ed_r, sh_r, cell_r).sum()
     assert torch.allclose(e.detach(), e_r.detach(), atol=1e-6), (
         f"complete long-range not rotation-invariant: {(e - e_r).abs().item():.2e}"
     )
