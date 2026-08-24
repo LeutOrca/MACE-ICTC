@@ -22,6 +22,20 @@ from mace_ictc.dispersion_delta import periodic_geometry_sha256
 
 
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
+_INPUT_SCHEMA_V1 = "mace-ictc-vasp-mbd-energy-input-v1"
+_INPUT_SCHEMA_V2 = "mace-ictc-vasp-mbd-energy-input-v2"
+_MD22_CONTRACTS = {
+    "AT-AT": {
+        "species_order": ["H", "C", "N", "O"],
+        "species_counts": [22, 20, 14, 4],
+        "expected_valence_electrons": 196,
+    },
+    "AT-AT-CG-CG": {
+        "species_order": ["H", "C", "N", "O"],
+        "species_counts": [42, 38, 30, 8],
+        "expected_valence_electrons": 392,
+    },
+}
 
 
 def sha256(path: Path) -> str:
@@ -75,6 +89,24 @@ def parse_vasp_energy_text(outcar_text: str, oszicar_text: str) -> dict:
         rf"(?mi)^\s*(?:DAV|RMM|CG|DIA)\s*:\s*\d+\s+{_NUMBER}\s+({_NUMBER})",
         oszicar_text,
     )
+    nelect = _last_match(rf"(?mi)^\s*NELECT\s*=\s*({_NUMBER})", outcar_text)
+    nions = _last_match(r"\bNIONS\s*=\s*(\d+)", outcar_text)
+    zval_line = _last_match(r"(?mi)^\s*ZVAL\s*=\s*([^\n]+)", outcar_text)
+    zval = (
+        [float(value) for value in re.findall(_NUMBER, zval_line)]
+        if zval_line is not None
+        else None
+    )
+    title_symbols = re.findall(
+        r"(?mi)^\s*TITEL\s*=\s*PAW_PBE\s+(\S+)", outcar_text
+    )
+    potcar_symbols = re.findall(
+        r"(?mi)^\s*POTCAR:\s*PAW_PBE\s+(\S+)", outcar_text
+    )
+    if title_symbols:
+        outcar_species = title_symbols
+    else:
+        outcar_species = list(dict.fromkeys(potcar_symbols))
     if not version or not energies:
         raise ValueError("VASP version or total energy is missing")
     return {
@@ -89,6 +121,10 @@ def parse_vasp_energy_text(outcar_text: str, oszicar_text: str) -> dict:
         "run_complete": "General timing and accounting informations" in outcar_text,
         "fft_grid": [int(value) for value in fft_values[-1]] if fft_values else None,
         "pd_failure_signature": "d_lr(pp)<=0" in outcar_text,
+        "nelect": float(nelect) if nelect is not None else None,
+        "nions": int(nions) if nions is not None else None,
+        "zval": zval,
+        "potcar_symbols": outcar_species,
     }
 
 
@@ -136,6 +172,113 @@ def _audit_inputs(run_dir: Path, metadata: dict) -> dict[str, str]:
     return actual
 
 
+def _parse_potcar_metadata(path: Path) -> dict:
+    text = path.read_text(encoding="latin-1")
+    symbols = re.findall(r"(?mi)^\s*TITEL\s*=\s*PAW_PBE\s+(\S+)", text)
+    zval = [float(value) for value in re.findall(rf"\bZVAL\s*=\s*({_NUMBER})", text)]
+    if not symbols or len(zval) != len(symbols):
+        raise ValueError("POTCAR TITEL/ZVAL metadata is incomplete")
+    return {"symbols": symbols, "zval": zval}
+
+
+def _validate_md22_v2_inputs(
+    run_dir: Path,
+    metadata: dict,
+    incar: dict[str, str],
+    atoms,
+    parsed: dict,
+) -> dict:
+    if "NELECT" in incar:
+        raise ValueError("MD22 v2 INCAR must not override NELECT")
+    if "ADDGRID" in incar:
+        raise ValueError("MD22 v2 INCAR must not set ADDGRID")
+    if metadata.get("force_label_available") is not False:
+        raise ValueError("MD22 v2 input must explicitly disable force labels")
+    if metadata.get("stress_label_available") is not False:
+        raise ValueError("MD22 v2 input must explicitly disable stress labels")
+
+    system = metadata.get("source_system")
+    if system not in _MD22_CONTRACTS:
+        raise ValueError(f"unsupported MD22 source system: {system!r}")
+    frozen = _MD22_CONTRACTS[system]
+    for key in ("species_order", "species_counts", "expected_valence_electrons"):
+        if metadata.get(key) != frozen[key]:
+            raise ValueError(f"MD22 v2 {key} differs from frozen {system} contract")
+    if metadata.get("formal_charge") != 0:
+        raise ValueError("MD22 first-batch formal charge must be neutral")
+    if metadata.get("incar_nelect_override") is not False:
+        raise ValueError("MD22 v2 metadata must forbid an INCAR NELECT override")
+
+    chemical_symbols = atoms.get_chemical_symbols()
+    actual_species_order = list(dict.fromkeys(chemical_symbols))
+    actual_species_counts = [chemical_symbols.count(symbol) for symbol in actual_species_order]
+    if actual_species_order != frozen["species_order"]:
+        raise ValueError(
+            f"POSCAR species order {actual_species_order} != {frozen['species_order']}"
+        )
+    if actual_species_counts != frozen["species_counts"]:
+        raise ValueError("POSCAR species counts differ from frozen MD22 contract")
+
+    potcar = _parse_potcar_metadata(run_dir / "POTCAR")
+    if potcar["symbols"] != frozen["species_order"]:
+        raise ValueError(
+            f"POTCAR species order {potcar['symbols']} != {frozen['species_order']}"
+        )
+    if parsed["potcar_symbols"] != frozen["species_order"]:
+        raise ValueError(
+            "OUTCAR POTCAR species order does not match the frozen input contract"
+        )
+
+    count = len(atoms)
+    poscar_to_original = metadata.get("poscar_to_original_index")
+    original_to_poscar = metadata.get("original_to_poscar_index")
+    original_symbols = metadata.get("original_atom_order")
+    expected_permutation = list(range(count))
+    if not (
+        isinstance(poscar_to_original, list)
+        and isinstance(original_to_poscar, list)
+        and isinstance(original_symbols, list)
+        and sorted(poscar_to_original) == expected_permutation
+        and sorted(original_to_poscar) == expected_permutation
+        and len(original_symbols) == count
+    ):
+        raise ValueError("MD22 v2 atom permutation metadata is not bijective")
+    for poscar_index, original_index in enumerate(poscar_to_original):
+        if original_to_poscar[original_index] != poscar_index:
+            raise ValueError("MD22 v2 atom permutation maps are not inverses")
+        if original_symbols[original_index] != chemical_symbols[poscar_index]:
+            raise ValueError("POSCAR atom permutation differs from RUN.json")
+
+    expected_electrons = float(frozen["expected_valence_electrons"])
+    electron_sum = sum(
+        count_value * zval
+        for count_value, zval in zip(frozen["species_counts"], potcar["zval"])
+    )
+    electron_contract_valid = bool(
+        math.isclose(electron_sum, expected_electrons, abs_tol=1.0e-12)
+        and parsed["nelect"] is not None
+        and math.isclose(parsed["nelect"], expected_electrons, abs_tol=1.0e-8)
+        and parsed["nions"] == count
+        and parsed["zval"] is not None
+        and len(parsed["zval"]) == len(potcar["zval"])
+        and all(
+            math.isclose(actual, expected, abs_tol=1.0e-12)
+            for actual, expected in zip(parsed["zval"], potcar["zval"])
+        )
+    )
+    return {
+        "source_system": system,
+        "source_frame_index": metadata.get("source_frame_index"),
+        "formal_charge": metadata["formal_charge"],
+        "expected_valence_electrons": int(expected_electrons),
+        "outcar_nelect": parsed["nelect"],
+        "outcar_nions": parsed["nions"],
+        "outcar_zval": parsed["zval"],
+        "electron_contract_valid": electron_contract_valid,
+        "species_contract_valid": True,
+    }
+
+
 def reference_parity(
     reference: float | None,
     mbd_energy: float,
@@ -167,7 +310,8 @@ def parse_energy_label(run_dir: Path) -> dict:
     if not metadata_path.is_file() or not outcar.is_file() or not oszicar.is_file():
         raise FileNotFoundError(f"RUN.json, OUTCAR, or OSZICAR missing in {run_dir}")
     metadata = json.loads(metadata_path.read_text())
-    if metadata.get("schema") != "mace-ictc-vasp-mbd-energy-input-v1":
+    input_schema = metadata.get("schema")
+    if input_schema not in {_INPUT_SCHEMA_V1, _INPUT_SCHEMA_V2}:
         raise ValueError("unsupported energy-label input schema")
     input_sha256 = _audit_inputs(run_dir, metadata)
     parsed = parse_vasp_energy_text(
@@ -189,6 +333,22 @@ def parse_energy_label(run_dir: Path) -> dict:
         raise ValueError("periodic geometry hash no longer matches RUN.json")
     if len(atoms) != int(metadata["num_atoms"]):
         raise ValueError("POSCAR atom count no longer matches RUN.json")
+
+    v2_contract = {
+        "source_system": None,
+        "source_frame_index": None,
+        "formal_charge": None,
+        "expected_valence_electrons": None,
+        "outcar_nelect": parsed["nelect"],
+        "outcar_nions": parsed["nions"],
+        "outcar_zval": parsed["zval"],
+        "electron_contract_valid": None,
+        "species_contract_valid": None,
+    }
+    if input_schema == _INPUT_SCHEMA_V2:
+        v2_contract = _validate_md22_v2_inputs(
+            run_dir, metadata, incar, atoms, parsed
+        )
 
     ediff = float(incar.get("EDIFF", "1e-5"))
     lreal = _parse_bool(incar.get("LREAL"))
@@ -236,6 +396,18 @@ def parse_energy_label(run_dir: Path) -> dict:
             )
         )
         and ("lreal" not in metadata or lreal is metadata["lreal"])
+        and (
+            input_schema != _INPUT_SCHEMA_V2
+            or (
+                incar.get("PREC", "").strip().lower() == "accurate"
+                and _parse_bool(incar.get("LVDWEXPANSION")) is True
+                and incar.get("ITIM") == "-1"
+                and "NELECT" not in incar
+                and "ADDGRID" not in incar
+                and kpoints["mesh"] == [1, 1, 1]
+                and kpoints["shift"] == [0, 0, 0]
+            )
+        )
     )
     energies_finite = bool(
         math.isfinite(parsed["total_energy_eV"])
@@ -254,6 +426,13 @@ def parse_energy_label(run_dir: Path) -> dict:
         and energies_finite
         and not parsed["pd_failure_signature"]
         and settings_valid
+        and (
+            input_schema != _INPUT_SCHEMA_V2
+            or (
+                v2_contract["electron_contract_valid"] is True
+                and v2_contract["species_contract_valid"] is True
+            )
+        )
     )
 
     num_atoms = len(atoms)
@@ -266,7 +445,12 @@ def parse_energy_label(run_dir: Path) -> dict:
         tolerance,
     )
     return {
-        "schema": "mace-ictc-vasp-mbd-energy-label-v1",
+        "schema": (
+            "mace-ictc-vasp-mbd-energy-label-v2"
+            if input_schema == _INPUT_SCHEMA_V2
+            else "mace-ictc-vasp-mbd-energy-label-v1"
+        ),
+        "input_schema": input_schema,
         "parsed_utc": datetime.now(timezone.utc).isoformat(),
         "valid": valid,
         "name": metadata["name"],
@@ -312,6 +496,7 @@ def parse_energy_label(run_dir: Path) -> dict:
         "reference_parity_abs_delta_eV_per_atom": parity["abs_delta_eV_per_atom"],
         "reference_parity_tolerance_eV_per_atom": tolerance,
         "reference_parity_pass": parity["pass"],
+        **v2_contract,
     }
 
 

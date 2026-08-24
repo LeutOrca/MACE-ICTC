@@ -199,3 +199,167 @@ def test_kpoint_metadata_must_match_gamma_centered_input(tmp_path):
         "mesh": [3, 3, 1],
         "shift": [0, 0, 0],
     }
+
+
+def _write_md22_v2_fixture(run_dir: Path, *, nelect: float = 196.0) -> None:
+    from ase import Atoms
+    from ase.io import read, write
+    from mace_ictc.dispersion_delta import periodic_geometry_sha256
+
+    run_dir.mkdir()
+    symbols = ["H"] * 22 + ["C"] * 20 + ["N"] * 14 + ["O"] * 4
+    positions = [
+        [(index % 10) * 0.8 + 4.0, ((index // 10) % 6) * 0.9 + 4.0, (index % 5) * 0.7 + 4.0]
+        for index in range(60)
+    ]
+    atoms = Atoms(symbols, positions=positions, cell=[30.0, 30.0, 30.0], pbc=True)
+    write(run_dir / "POSCAR", atoms, format="vasp", direct=True, vasp5=True, sort=False)
+    (run_dir / "INCAR").write_text("""PREC = Accurate
+ENCUT = 400
+EDIFF = 1e-6
+ISMEAR = 0
+SIGMA = 0.10
+IVDW = 202
+NSW = 0
+IBRION = -1
+LREAL = .FALSE.
+VDW_SR = 0.83
+LSCSGRAD = .FALSE.
+LVDWEXPANSION = .TRUE.
+ITIM = -1
+""")
+    (run_dir / "KPOINTS").write_text(
+        "MD22 Gamma-centered 1x1x1\n0\nGamma\n1 1 1\n0 0 0\n"
+    )
+    (run_dir / "POTCAR").write_text("""TITEL = PAW_PBE H 15Jun2001
+POMASS = 1.0; ZVAL = 1.0
+ENMAX = 250
+TITEL = PAW_PBE C 08Apr2002
+POMASS = 12.0; ZVAL = 4.0
+ENMAX = 400
+TITEL = PAW_PBE N 08Apr2002
+POMASS = 14.0; ZVAL = 5.0
+ENMAX = 400
+TITEL = PAW_PBE O 08Apr2002
+POMASS = 16.0; ZVAL = 6.0
+ENMAX = 400
+""")
+    staged = read(run_dir / "POSCAR")
+    metadata = {
+        "schema": "mace-ictc-vasp-mbd-energy-input-v2",
+        "name": "md22-at-at-f03000",
+        "scope": "md22-mbd-energy-component",
+        "label_kind": "mbd_energy_component",
+        "reference_method": "PBE+MBD@rsSCS (IVDW=202, VDW_SR=0.83)",
+        "reference_backend": "VASP k-space MBD@rsSCS",
+        "boundary_condition": "periodic-3d isolated-molecule supercell",
+        "expected_vasp_version": "6.4.1",
+        "source_system": "AT-AT",
+        "source_frame_index": 3000,
+        "formal_charge": 0,
+        "expected_valence_electrons": 196,
+        "incar_nelect_override": False,
+        "species_order": ["H", "C", "N", "O"],
+        "species_counts": [22, 20, 14, 4],
+        "original_atom_order": symbols,
+        "poscar_to_original_index": list(range(60)),
+        "original_to_poscar_index": list(range(60)),
+        "periodic_geometry_sha256": periodic_geometry_sha256(
+            staged.positions, staged.numbers, staged.cell.array, staged.pbc
+        ),
+        "num_atoms": 60,
+        "kmesh": [1, 1, 1],
+        "kpoint_shift": [0, 0, 0],
+        "ismear": 0,
+        "sigma_eV": 0.10,
+        "encut_eV": 400.0,
+        "ediff_eV": 1.0e-6,
+        "lreal": False,
+        "role": "numerical_gate_only",
+        "primary_split": None,
+        "force_label_available": False,
+        "stress_label_available": False,
+        "input_sha256": {
+            name: _sha256(run_dir / name)
+            for name in ("INCAR", "POSCAR", "KPOINTS", "POTCAR")
+        },
+    }
+    (run_dir / "RUN.json").write_text(json.dumps(metadata))
+    (run_dir / "OUTCAR").write_text(f"""vasp.6.4.1 05Apr23
+ POTCAR: PAW_PBE H 15Jun2001
+ POTCAR: PAW_PBE C 08Apr2002
+ POTCAR: PAW_PBE N 08Apr2002
+ POTCAR: PAW_PBE O 08Apr2002
+ IVDW = 202
+ VDW_SR = 0.83
+ LSCSGRAD = F
+ number of dos NEDOS = 301 number of ions NIONS = 60
+ ZVAL = 1.00 4.00 5.00 6.00
+ NELECT = {nelect:.4f} total number of electrons
+ dimension x,y,z NGXF= 120 NGYF= 120 NGZF= 120
+ Edisp(N=inf): -2.000000000000
+ free  energy   TOTEN  = -500.000000000000 eV
+ ------------------------ aborting loop because EDIFF is reached ----------------------------------------
+ General timing and accounting informations for this job:
+""")
+    (run_dir / "OSZICAR").write_text(
+        "RMM:  20 -.50000000E+03 -.100000E-07 -.100000E-09 20 .1E-04\n"
+    )
+
+
+def test_md22_v2_parser_validates_electron_and_species_contract(tmp_path):
+    module = _module()
+    run_dir = tmp_path / "run"
+    _write_md22_v2_fixture(run_dir)
+
+    result = module.parse_energy_label(run_dir)
+
+    assert result["valid"] is True
+    assert result["input_schema"] == "mace-ictc-vasp-mbd-energy-input-v2"
+    assert result["source_system"] == "AT-AT"
+    assert result["source_frame_index"] == 3000
+    assert result["formal_charge"] == 0
+    assert result["expected_valence_electrons"] == 196
+    assert result["outcar_nelect"] == pytest.approx(196.0)
+    assert result["outcar_nions"] == 60
+    assert result["outcar_zval"] == [1.0, 4.0, 5.0, 6.0]
+    assert result["electron_contract_valid"] is True
+    assert result["species_contract_valid"] is True
+
+
+def test_md22_v2_parser_marks_wrong_electron_count_invalid(tmp_path):
+    module = _module()
+    run_dir = tmp_path / "run"
+    _write_md22_v2_fixture(run_dir, nelect=195.0)
+
+    result = module.parse_energy_label(run_dir)
+
+    assert result["valid"] is False
+    assert result["electron_contract_valid"] is False
+
+
+def test_md22_v2_parser_rejects_nelect_override_and_wrong_potcar_order(tmp_path):
+    module = _module()
+    run_dir = tmp_path / "run"
+    _write_md22_v2_fixture(run_dir)
+    with (run_dir / "INCAR").open("a") as handle:
+        handle.write("NELECT = 196\n")
+    metadata = json.loads((run_dir / "RUN.json").read_text())
+    metadata["input_sha256"]["INCAR"] = _sha256(run_dir / "INCAR")
+    (run_dir / "RUN.json").write_text(json.dumps(metadata))
+
+    with pytest.raises(ValueError, match="must not override NELECT"):
+        module.parse_energy_label(run_dir)
+
+    (run_dir / "INCAR").write_text((run_dir / "INCAR").read_text().replace("NELECT = 196\n", ""))
+    potcar = (run_dir / "POTCAR").read_text()
+    blocks = potcar.split("TITEL = ")[1:]
+    (run_dir / "POTCAR").write_text(
+        "".join("TITEL = " + block for block in (blocks[1], blocks[0], blocks[2], blocks[3]))
+    )
+    metadata["input_sha256"]["INCAR"] = _sha256(run_dir / "INCAR")
+    metadata["input_sha256"]["POTCAR"] = _sha256(run_dir / "POTCAR")
+    (run_dir / "RUN.json").write_text(json.dumps(metadata))
+
+    with pytest.raises(ValueError, match="POTCAR species order"):
+        module.parse_energy_label(run_dir)
