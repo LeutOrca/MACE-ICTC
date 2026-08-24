@@ -403,6 +403,15 @@ class LAMMPS_MP(torch.autograd.Function):
         return gout, None
 
 
+def _prepare_mbd_for_tensor_tracing(model: nn.Module) -> None:
+    """Select the branchless MBD-SLQ path required by tensor tracers."""
+    for module in model.modules():
+        if hasattr(module, "pd_amortize"):
+            module.pd_amortize = False
+        if hasattr(module, "mbd_static_batch"):
+            module.mbd_static_batch = True
+
+
 class _TorchScriptEdgeVecCore(nn.Module):
     """Core wrapper to make precomputed_edge_vec traceable (positional arg).
 
@@ -412,6 +421,7 @@ class _TorchScriptEdgeVecCore(nn.Module):
 
     def __init__(self, model: nn.Module, *, export_reciprocal_source: bool = False):
         super().__init__()
+        _prepare_mbd_for_tensor_tracing(model)
         self.model = model
         self.external_tensor_rank = _resolve_model_external_tensor_rank(model)
         self.external_tensor_specs = _resolve_model_external_tensor_specs(model)
@@ -493,6 +503,7 @@ class _TorchScriptEdgeVecCoreWithFidelity(nn.Module):
 
     def __init__(self, model: nn.Module, *, export_reciprocal_source: bool = False):
         super().__init__()
+        _prepare_mbd_for_tensor_tracing(model)
         self.model = model
         self.external_tensor_rank = _resolve_model_external_tensor_rank(model)
         self.external_tensor_specs = _resolve_model_external_tensor_specs(model)

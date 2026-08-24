@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 import importlib.util
 from types import SimpleNamespace
@@ -1332,6 +1333,12 @@ def test_mbd_torchscript_core_accepts_variable_atom_and_edge_counts():
         return (pos, A, batch, src, dst, shifts, cell, edge_vec, src, dst, shifts, edge_vec, external)
 
     core = _TorchScriptEdgeVecCore(model).eval()
+    with torch.no_grad():
+        for module in core.modules():
+            prewarm = getattr(module, "prewarm_caches", None)
+            if callable(prewarm):
+                prewarm(device=torch.device("cpu"), dtype=torch.float64)
+        _ = core(*make_inputs(5))
     traced = torch.jit.trace(core, make_inputs(5), check_trace=False, strict=False)
     for n in (4, 7):
         out = traced(*make_inputs(n))
@@ -1355,6 +1362,7 @@ def test_mbd_slq_torchscript_core_accepts_variable_atom_and_edge_counts():
     ).to(dtype=torch.float64)
     model.dispersion.term.num_probes = 3
     model.dispersion.term.lanczos_steps = 6
+    eager_model = copy.deepcopy(model)
 
     def make_inputs(n: int):
         torch.manual_seed(n + 100)
@@ -1378,12 +1386,34 @@ def test_mbd_slq_torchscript_core_accepts_variable_atom_and_edge_counts():
         return (pos, A, batch, src, dst, shifts, cell, edge_vec, src, dst, shifts, edge_vec, external)
 
     core = _TorchScriptEdgeVecCore(model).eval()
+    with torch.no_grad():
+        for module in core.modules():
+            prewarm = getattr(module, "prewarm_caches", None)
+            if callable(prewarm):
+                prewarm(device=torch.device("cpu"), dtype=torch.float64)
+        _ = core(*make_inputs(6))
     traced = torch.jit.trace(core, make_inputs(6), check_trace=False, strict=False)
     for n in (4, 8):
-        out = traced(*make_inputs(n))
+        inputs = make_inputs(n)
+        out = traced(*inputs)
         assert isinstance(out, tuple) and len(out) == 6
         assert out[0].shape == (n, 1)
         assert torch.isfinite(out[0]).all(), f"non-finite traced SLQ-MBD energy at N={n}"
+        eager_energy = eager_model(
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            inputs[5],
+            inputs[6],
+            precomputed_edge_vec=inputs[7],
+            dispersion_edge_src=inputs[8],
+            dispersion_edge_dst=inputs[9],
+            dispersion_edge_shifts=inputs[10],
+            precomputed_dispersion_edge_vec=inputs[11],
+        )
+        assert torch.allclose(out[0], eager_energy, atol=1e-10, rtol=1e-10)
 
 
 def test_model_complete_long_range_smoke():

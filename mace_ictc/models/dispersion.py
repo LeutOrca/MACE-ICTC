@@ -1885,15 +1885,11 @@ class ManyBodyDispersionSLQ(nn.Module):
 
         n_probe = max(int(self.num_probes), 1)  # rademacher: fixed P, identical per graph
         steps = max(int(self.lanczos_steps), 1)
-        if self.mbd_static_batch and num_graphs > 1:
-            # --- make_fx STATIC path: the bucketing pads every sample to a fixed size, so the G
-            # graphs in a batch are EQUAL-SIZE (m_max = n_atoms // num_graphs) and contiguous. The
-            # per-graph split is then a RESHAPE (no .nonzero / int(size) -> no data-dependent symint
-            # u0, so make_fx can trace it). Local atom id within graph g = global id - g*m_max;
-            # padding atoms (if any) carry omega=0 and contribute nothing. ---
-            # make_fx STATIC path. Graphs are NOT guaranteed equal-size, so SCATTER each atom to its
+        if self.mbd_static_batch:
+            # Tensor-tracing path for one or more graphs. Graphs are not guaranteed equal-size, so
+            # scatter each atom to its
             # (graph, within-graph-rank) slot in a [G, m_max] grid with m_max = n_atoms (a safe upper
-            # bound -> no overflow). All ops are fixed-shape / make_fx-safe (bincount/cumsum/scatter,
+            # bound -> no overflow). All ops are fixed-shape / make_fx-safe (index_add/cumsum/scatter,
             # no .nonzero, no int(size)). Atoms are contiguous per graph (the loader concatenates), so
             # within-rank = global_id - graph_start. The matvec below stays O(E) on the edges, so the
             # over-pad (m_max=N) only inflates the cheap diagonal + Lanczos-vector ops, not the edges.
@@ -1975,7 +1971,7 @@ class ManyBodyDispersionSLQ(nn.Module):
         probes_batch = probes_full.unsqueeze(0) * atom_valid.view(G, 1, m_max, 1)  # [G,P,m_max,3]
 
         omega_sq = omega_batch.square().view(G, 1, m_max, 1)  # [G,1,m_max,1]
-        if self.mbd_static_batch and num_graphs > 1:
+        if self.mbd_static_batch:
             # STATIC matvec: flatten v -> [P, N, 3] (N = G*m_max, contiguous by graph) and scatter the
             # coupling with GLOBAL atom indices (edge_src/edge_dst). This needs no [G, e_max] edge
             # reshape, so it handles the (unequal) per-graph edge counts -> make_fx-safe (fixed E).
@@ -2056,7 +2052,7 @@ class ManyBodyDispersionSLQ(nn.Module):
             trace_sqrt = self._lanczos_quad(matvec, probes_batch, steps).mean(dim=1)  # [G]
         omega_sum = omega_batch.sum(dim=1)                               # [G] (padding omega=0)
         e_graph = 0.5 * trace_sqrt - 1.5 * omega_sum                     # [G]
-        if self.mbd_static_batch and num_graphs > 1:
+        if self.mbd_static_batch:
             # vectorized scatter of per-graph energy back to atoms (make_fx-safe; no Python loop /
             # data-dependent index_put). per_atom[a] = e_graph[graph(a)] / atoms_in_graph(a).
             per_atom = (e_graph / counts.clamp_min(1).to(e_graph.dtype)).index_select(0, batch)  # [N]
