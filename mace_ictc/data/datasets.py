@@ -12,6 +12,104 @@ from typing import Tuple, Optional, Dict, Any
 from mace_ictc.data.preprocessing import load_read_blocks, sanitize_edge_shifts_for_pbc
 
 
+_ENERGY_COMPONENT_REQUIRED_DATASETS = {
+    "atomic_numbers",
+    "positions_A",
+    "cell_A",
+    "pbc",
+    "mbd_energy_eV",
+}
+_ENERGY_COMPONENT_REQUIRED_ATTRIBUTES = {
+    "structure_sha256",
+    "result_sha256",
+    "family",
+    "split_group",
+    "split",
+    "tag",
+}
+_FORBIDDEN_FORCE_STRESS_KEYS = {"force", "forces", "stress", "stresses"}
+
+
+def _h5_text(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return str(value)
+
+
+class EnergyComponentH5Dataset(Dataset):
+    """Read the strict MBD energy-component H5 contract without force labels."""
+
+    def __init__(self, file_path):
+        import os
+
+        self.file_path = os.path.abspath(os.fspath(file_path))
+        self._h5_file = None
+        if not os.path.isfile(self.file_path):
+            raise FileNotFoundError(f"Energy-component H5 file not found: {self.file_path}")
+
+        with h5py.File(self.file_path, "r") as handle:
+            if _h5_text(handle.attrs.get("schema", "")) != "mace-ictc-energy-component-h5-v1":
+                raise ValueError("unsupported energy-component H5 schema")
+            if _h5_text(handle.attrs.get("label_contract", "")) != "mbd-energy-component-v1":
+                raise ValueError("unsupported energy-component label contract")
+            if bool(handle.attrs.get("force_label_available", True)):
+                raise ValueError("energy-component H5 must declare force_label_available=false")
+            if bool(handle.attrs.get("stress_label_available", True)):
+                raise ValueError("energy-component H5 must declare stress_label_available=false")
+
+            self.sample_keys = sorted(handle.keys())
+            if not self.sample_keys:
+                raise ValueError("energy-component H5 contains no samples")
+            for sample_key in self.sample_keys:
+                group = handle[sample_key]
+                present = set(group.keys())
+                forbidden = present & _FORBIDDEN_FORCE_STRESS_KEYS
+                if forbidden:
+                    raise ValueError(
+                        "energy-component H5 contains forbidden force/stress payloads: "
+                        + ", ".join(sorted(forbidden))
+                    )
+                missing = _ENERGY_COMPONENT_REQUIRED_DATASETS - present
+                if missing:
+                    raise ValueError(
+                        f"{sample_key} is missing required datasets: {sorted(missing)}"
+                    )
+                missing_attrs = _ENERGY_COMPONENT_REQUIRED_ATTRIBUTES - set(group.attrs.keys())
+                if missing_attrs:
+                    raise ValueError(
+                        f"{sample_key} is missing required attributes: {sorted(missing_attrs)}"
+                    )
+                num_atoms = int(group["atomic_numbers"].shape[0])
+                if group["positions_A"].shape != (num_atoms, 3):
+                    raise ValueError(f"{sample_key} positions_A shape does not match atomic_numbers")
+                if group["cell_A"].shape != (3, 3) or group["pbc"].shape != (3,):
+                    raise ValueError(f"{sample_key} cell_A or pbc shape is invalid")
+
+    def __len__(self):
+        return len(self.sample_keys)
+
+    def __getitem__(self, index):
+        if self._h5_file is None:
+            self._h5_file = h5py.File(self.file_path, "r")
+        group = self._h5_file[self.sample_keys[index]]
+        metadata = {
+            name: _h5_text(group.attrs[name])
+            for name in _ENERGY_COMPONENT_REQUIRED_ATTRIBUTES
+        }
+        metadata.update(
+            force_label_available=False,
+            stress_label_available=False,
+        )
+        return {
+            "atomic_numbers": torch.from_numpy(group["atomic_numbers"][:]).long(),
+            "positions_A": torch.from_numpy(group["positions_A"][:]).double(),
+            "cell_A": torch.from_numpy(group["cell_A"][:]).double(),
+            "pbc": torch.from_numpy(group["pbc"][:]).bool(),
+            "mbd_energy_eV": torch.as_tensor(group["mbd_energy_eV"][()], dtype=torch.float64),
+            "metadata": metadata,
+        }
+
+
 def _load_struct_property_file(file_path: str, *, kind: str) -> torch.Tensor:
     """
     Load per-structure (graph-level) properties from an external file.
