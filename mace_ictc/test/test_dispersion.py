@@ -2467,6 +2467,7 @@ def test_force_trainer_makefx_with_explicit_mbd_dispersion_edges(monkeypatch):
         train_makefx_compile=True,
         require_train_makefx_compile=True,
     )
+    total_charge = torch.zeros(cell.size(0), dtype=dtype)
 
     e_fx, grad_fx = trainer._makefx_forward(
         pos,
@@ -2476,6 +2477,7 @@ def test_force_trainer_makefx_with_explicit_mbd_dispersion_edges(monkeypatch):
         edge_dst,
         edge_shifts,
         cell,
+        total_charge,
         dispersion_edge_src=disp_src,
         dispersion_edge_dst=disp_dst,
         dispersion_edge_shifts=disp_shifts.to(dtype),
@@ -2490,6 +2492,7 @@ def test_force_trainer_makefx_with_explicit_mbd_dispersion_edges(monkeypatch):
         edge_dst,
         edge_shifts,
         cell,
+        total_charge=total_charge,
         dispersion_edge_src=disp_src,
         dispersion_edge_dst=disp_dst,
         dispersion_edge_shifts=disp_shifts.to(dtype),
@@ -2732,7 +2735,7 @@ def test_mfftorch_mbd_dispersion_rejects_multi_image_runtime_cutoff():
         assert "engine_->requires_mbd_dispersion_edges()" in text
 
 
-def test_mfftorch_aoti_mbd_reciprocal_requires_fallback_guard():
+def test_mfftorch_aoti_mbd_reciprocal_selects_safe_runtime_path():
     repo = Path(__file__).resolve().parents[2]
     engine = (repo / "lammps_user_mfftorch" / "src" / "USER-MFFTORCH" / "mff_torch_engine.cpp").read_text()
     engine_h = (repo / "lammps_user_mfftorch" / "src" / "USER-MFFTORCH" / "mff_torch_engine.h").read_text()
@@ -2740,8 +2743,15 @@ def test_mfftorch_aoti_mbd_reciprocal_requires_fallback_guard():
     export_libtorch = (repo / "mace_ictc" / "cli" / "export_libtorch_core.py").read_text()
     lammps_mliap = (repo / "mace_ictc" / "interfaces" / "lammps_mliap.py").read_text()
     train_loop = (repo / "mace_ictc" / "training" / "train_loop.py").read_text()
-    assert "AOTI .pt2 combines explicit MBD dispersion edges with runtime reciprocal" in engine
-    assert "run_forward_backward(pos0, A, edge_src, edge_dst, edge_shifts, cell" in engine
+    combined_branch_start = engine.index(
+        "if (aoti_takes_dispersion_edges_arg_ && core_exports_reciprocal_source_"
+    )
+    combined_branch_end = engine.index("MFFOutputs out = run_aoti", combined_branch_start)
+    combined_branch = engine[combined_branch_start:combined_branch_end]
+    assert "if (have_ts_fallback_)" in combined_branch
+    assert "return run_forward_backward(pos0, A, edge_src, edge_dst, edge_shifts, cell" in combined_branch
+    assert "throw std::runtime_error" not in combined_branch
+    assert "outs[2].narrow(0, 0, ntot).clone().contiguous()" in engine
     assert export.count('mf.write(f"fallback {args.fallback}\\n")') >= 2
     assert "if emit_rs or use_explicit_dispersion_edges:" in export
     assert "_long_range_deploy_metadata(" in export
@@ -2796,9 +2806,9 @@ def test_mfftorch_aoti_mbd_reciprocal_requires_fallback_guard():
     assert '\\"dispersion_training_graph_rule\\"' in engine
     assert '\\"dispersion_deployment_graph_rule\\"' in engine
     assert 'parse_string_from_metadata(content, "\\"mbd_operator_backend\\""' in engine
-    assert "does not yet support mbd_operator_backend=pme_fft at deployment" in engine
-    assert "cuFFT MBD dipole-tensor matvec backend is not implemented" in export
-    assert "cuFFT MBD dipole-tensor matvec backend is not implemented" in export_libtorch
+    assert 'mbd_operator_backend_ != "pme_fft"' not in engine
+    assert 'mbd_operator_backend == "pme_fft"' in export
+    assert 'term.quadrature = "newton-schulz"' in export
     assert "const std::string& dispersion_training_graph_rule() const" in engine_h
     assert "const std::string& dispersion_deployment_graph_rule() const" in engine_h
     assert 'std::string dispersion_training_graph_rule_ = "none"' in engine_h
