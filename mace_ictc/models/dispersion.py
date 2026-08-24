@@ -1899,7 +1899,11 @@ class ManyBodyDispersionSLQ(nn.Module):
             # over-pad (m_max=N) only inflates the cheap diagonal + Lanczos-vector ops, not the edges.
             G = num_graphs
             m_max = n_atoms
-            counts = torch.bincount(batch, minlength=G)                                  # [G] atoms/graph
+            counts = torch.zeros(G, dtype=torch.long, device=device).index_add(
+                0,
+                batch,
+                torch.ones_like(batch),
+            )                                                                            # [G] atoms/graph
             offsets = torch.cumsum(counts, 0) - counts                                   # [G] first global id/graph
             within = torch.arange(n_atoms, device=device) - offsets.index_select(0, batch)  # [N] within-graph rank
             flat = batch * m_max + within                                                # [N] slot in flat [G*m_max]
