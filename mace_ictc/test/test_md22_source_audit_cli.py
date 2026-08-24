@@ -51,3 +51,17 @@ def test_zip_audit_rejects_archive_extracted_mismatch(tmp_path):
     with pytest.raises(ValueError, match="does not match extracted"):
         module.audit_zip_archive(archive, xyz.name, xyz)
 
+
+def test_semantic_digest_verification_detects_tampering():
+    module = _module()
+    payload = {
+        "schema": "mace-ictc-md22-source-audit-v2",
+        "systems": {"AT-AT": {"num_frames": 20_001}},
+    }
+    payload["semantic_sha256"] = module.semantic_sha256(payload)
+
+    assert module.verify_semantic_sha256(payload) == payload["semantic_sha256"]
+
+    payload["systems"]["AT-AT"]["num_frames"] = 20_000
+    with pytest.raises(ValueError, match="semantic SHA256 mismatch"):
+        module.verify_semantic_sha256(payload)

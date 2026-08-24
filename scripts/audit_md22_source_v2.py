@@ -48,6 +48,27 @@ SOURCE_CONTRACTS = {
 }
 
 
+def semantic_sha256(payload: dict) -> str:
+    """Hash an audit document while excluding its self-referential digest."""
+
+    semantic_payload = dict(payload)
+    semantic_payload.pop("semantic_sha256", None)
+    encoded = json.dumps(
+        semantic_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_semantic_sha256(payload: dict) -> str:
+    expected = payload.get("semantic_sha256")
+    if not isinstance(expected, str):
+        raise ValueError("source audit is missing semantic_sha256")
+    actual = semantic_sha256(payload)
+    if actual != expected:
+        raise ValueError(f"semantic SHA256 mismatch: {actual} != {expected}")
+    return actual
+
+
 def _stream_sha256(handle, chunk_size: int = 1024 * 1024) -> str:
     digest = hashlib.sha256()
     while chunk := handle.read(chunk_size):
@@ -178,10 +199,7 @@ def build_source_audit(data_dir: str | Path) -> dict:
         "systems": systems,
         "cross_system_molecular_duplicate_groups": cross_system_duplicates,
     }
-    semantic_payload = json.dumps(
-        result, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode("utf-8")
-    result["semantic_sha256"] = hashlib.sha256(semantic_payload).hexdigest()
+    result["semantic_sha256"] = semantic_sha256(result)
     return result
 
 
@@ -240,4 +258,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
