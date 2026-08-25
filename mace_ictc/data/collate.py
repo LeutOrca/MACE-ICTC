@@ -29,6 +29,27 @@ def _append_dispersion_edges(out, mapping, node_offset):
     return True
 
 
+def energy_component_h5_collate(batch_list):
+    """Batch strict energy-component samples without fabricating force/stress tensors."""
+    if not batch_list:
+        raise ValueError("cannot collate an empty energy-component batch")
+    num_atoms = torch.as_tensor(
+        [int(item["atomic_numbers"].numel()) for item in batch_list], dtype=torch.long
+    )
+    return {
+        "atomic_numbers": torch.cat([item["atomic_numbers"] for item in batch_list]),
+        "positions_A": torch.cat([item["positions_A"] for item in batch_list]),
+        "batch_index": torch.repeat_interleave(
+            torch.arange(len(batch_list), dtype=torch.long), num_atoms
+        ),
+        "num_atoms": num_atoms,
+        "cell_A": torch.stack([item["cell_A"] for item in batch_list]),
+        "pbc": torch.stack([item["pbc"] for item in batch_list]),
+        "mbd_energy_eV": torch.stack([item["mbd_energy_eV"] for item in batch_list]),
+        "metadata": [item["metadata"] for item in batch_list],
+    }
+
+
 def my_collate_fn(batch_list):
     """
     Collate function for CustomDataset.
