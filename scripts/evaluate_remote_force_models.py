@@ -22,7 +22,13 @@ from mace_ictc.cli.train_mbd_monitor import (
 )
 from mace_ictc.evaluation.calculator import MyE3NNCalculator
 from mace_ictc.training.train_loop import _DEFAULT_E0_KEYS, _DEFAULT_E0_VALUES
-from mace_ictc.utils.checkpoint_metadata import get_checkpoint_e3_state_dict
+from mace_ictc.utils.checkpoint_metadata import (
+    get_arch_metadata,
+    get_checkpoint_e3_state_dict,
+    load_checkpoint_model_state,
+    resolve_checkpoint_build_architecture,
+    resolve_checkpoint_model_statistics,
+)
 
 
 def parse_named_path(value: str) -> tuple[str, Path]:
@@ -85,22 +91,42 @@ def load_calculator(
         map_location="cpu",
         weights_only=False,
     )
-    data_dir = checkpoint_path.parent if data_dir is None else Path(data_dir)
+    if data_dir is None:
+        raise ValueError(
+            "data_dir is required to reproduce the checkpoint's training statistics"
+        )
+    data_dir = Path(data_dir)
+    state_dict, state_source = get_checkpoint_e3_state_dict(checkpoint)
+    architecture = resolve_checkpoint_build_architecture(
+        checkpoint,
+        state_dict=state_dict,
+        fallback_channels=channels,
+        fallback_num_interaction=num_interaction,
+        fallback_correlation=correlation,
+    )
     parser = build_arg_parser()
-    # rebuild with the exact training max_radius (checkpoint records it)
-    max_radius = float(checkpoint.get("max_radius", 5.0))
-    disp_cutoff = float(checkpoint.get("dispersion_cutoff", 8.0))
+    max_radius = architecture["max_radius"]
+    metadata = get_arch_metadata(checkpoint)
+    disp_cutoff = float(
+        checkpoint.get("dispersion_cutoff", metadata.get("dispersion_cutoff", 8.0))
+    )
+    disp_switch_start = float(
+        checkpoint.get(
+            "dispersion_switch_start",
+            metadata.get("dispersion_switch_start", 0.0),
+        )
+    )
     model_args = [
         "--data-dir", str(data_dir),
-        "--channels", str(int(channels)),
-        "--lmax", "2",
-        "--max-ell", "2",
-        "--num-interaction", str(int(num_interaction)),
-        "--correlation", str(int(correlation)),
-        "--function-type", "bessel",
-        "--product-backend", "ictd-bridge-u",
+        "--channels", str(architecture["channels"]),
+        "--lmax", str(architecture["lmax"]),
+        "--max-ell", str(architecture["max_ell"]),
+        "--num-interaction", str(architecture["num_interaction"]),
+        "--correlation", str(architecture["correlation"]),
+        "--function-type", architecture["function_type"],
+        "--product-backend", architecture["product_backend"],
         "--max-radius", str(max_radius),
-        "--dtype", "float64",
+        "--dtype", architecture["dtype"],
         "--device", str(device),
         "--scaling", "rms_forces_scaling",
     ]
@@ -108,11 +134,13 @@ def load_calculator(
         model_args += [
             "--long-range-dispersion-mode", "pairwise-c6",
             "--dispersion-cutoff", str(disp_cutoff),
+            "--dispersion-switch-start", str(disp_switch_start),
         ]
     elif model_name in {"isotropic_mbd", "anisotropic_mbd"}:
         model_args += [
             "--long-range-dispersion-mode", "mbd-slq",
             "--dispersion-cutoff", str(disp_cutoff),
+            "--dispersion-switch-start", str(disp_switch_start),
             "--mbd-operator-backend", "edge_sparse",
             "--dispersion-slq-num-probes", "8",
             "--dispersion-slq-lanczos-steps", "16",
@@ -140,14 +168,23 @@ def load_calculator(
     }
 
     train_h5 = data_dir / "processed_train.h5"
-    avg_num_neighbors = _avg_num_neighbors_from_h5(str(train_h5))
-    scale, shift = _atomic_inter_scale_shift_from_h5(
+    fallback_avg_num_neighbors = _avg_num_neighbors_from_h5(str(train_h5))
+    fallback_scale, fallback_shift = _atomic_inter_scale_shift_from_h5(
         str(train_h5),
         atomic_energy_keys=keys,
         atomic_energy_values=values,
         scaling=args.scaling,
     )
-    dtype = torch.float64
+    statistics = resolve_checkpoint_model_statistics(
+        checkpoint,
+        fallback_avg_num_neighbors=fallback_avg_num_neighbors,
+        fallback_energy_output_scale=fallback_scale,
+        fallback_energy_output_shift=fallback_shift,
+    )
+    avg_num_neighbors = statistics["avg_num_neighbors"]
+    scale = statistics["energy_output_scale"]
+    shift = statistics["energy_output_shift"]
+    dtype = getattr(torch, architecture["dtype"])
     model = build_model_from_args(
         args,
         device,
@@ -157,15 +194,17 @@ def load_calculator(
         shift,
         keys,
     )
-    state_dict, state_source = get_checkpoint_e3_state_dict(checkpoint)
-    model.load_state_dict(state_dict, strict=True)
+    load_checkpoint_model_state(
+        model,
+        state_dict,
+        allow_legacy_energy_output_buffers=not bool(get_arch_metadata(checkpoint)),
+    )
     print(
         f"Loaded {model_name}: state={state_source} "
         f"avg_num_neighbors={avg_num_neighbors:.6f} "
         f"scale={scale:.6f} shift={shift:.6f}",
         flush=True,
     )
-    max_radius = float(checkpoint.get("max_radius", 5.0))
     return MyE3NNCalculator(
         model=model,
         atomic_energies_dict=atomic_energies,
@@ -206,6 +245,7 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--reference-forces", type=Path, required=True)
     parser.add_argument("--reference-energies", type=Path, required=True)
+    parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument(
         "--checkpoint",
         action="append",
@@ -234,7 +274,9 @@ def main() -> None:
     predictions: dict[str, dict[str, tuple[float, np.ndarray]]] = {}
 
     for model_name, checkpoint_path in args.checkpoint:
-        calculator = load_calculator(model_name, checkpoint_path, device)
+        calculator = load_calculator(
+            model_name, checkpoint_path, device, data_dir=args.data_dir
+        )
         predictions[model_name] = {}
         for case_id, atoms in cases.items():
             evaluated = atoms.copy()

@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -32,6 +33,14 @@ from mace_ictc.data import H5Dataset, collate_fn_h5
 from mace_ictc.utils.config import ModelConfig
 from mace_ictc.models.pure_cartesian_ictd_fix import PureCartesianICTDFix
 from mace_ictc.training.train_loop import _DEFAULT_E0_KEYS, _DEFAULT_E0_VALUES
+from mace_ictc.utils.checkpoint_metadata import (
+    build_dispersion_model_hyperparameters,
+    get_arch_metadata,
+    get_checkpoint_e3_state_dict,
+    load_checkpoint_model_state,
+    resolve_checkpoint_build_architecture,
+    resolve_checkpoint_model_statistics,
+)
 
 log = logging.getLogger("residual_disp")
 
@@ -82,6 +91,8 @@ def main(argv=None):
     ap.add_argument("--train-prefix", default="train")
     ap.add_argument("--val-prefix", default="val")
     ap.add_argument("--backbone-checkpoint", required=True, help="frozen short-range backbone (model_sr.pth)")
+    ap.add_argument("--backbone-data-dir", default=None,
+                    help="training-data directory used to reconstruct legacy backbone statistics")
     ap.add_argument("--mode", choices=["c6", "mbd"], default="c6")
     ap.add_argument("--checkpoint", default="model_disp_residual.pth")
     ap.add_argument("--epochs", type=int, default=10)
@@ -122,6 +133,10 @@ def main(argv=None):
                     help="control: freeze c6/r0 heads at the C6-prior init, train only s6")
     ap.add_argument("--log-interval", type=int, default=20)
     ap.add_argument("--num-workers", type=int, default=1)
+    ap.add_argument("--checkpoint-every", type=int, default=0,
+                    help="Also save a milestone every N completed epochs (0 disables).")
+    ap.add_argument("--preflight-only", action="store_true",
+                    help="Validate data, rebuild the backbone, and run one held-out pass only.")
     args = ap.parse_args(argv)
 
     if os.path.exists(args.checkpoint):
@@ -133,23 +148,27 @@ def main(argv=None):
 
     # ---- build model from backbone checkpoint (preserves architecture) ----
     ck = torch.load(args.backbone_checkpoint, map_location="cpu", weights_only=False)
-    sd = ck["e3trans_state_dict"] if "e3trans_state_dict" in ck else ck
+    sd, state_source = get_checkpoint_e3_state_dict(ck)
 
-    # reconstruct ModelConfig from checkpoint metadata (fall back to CLI args)
     th = ck.get("training_hyperparameters", {}) if isinstance(ck.get("training_hyperparameters"), dict) else {}
-    # infer channels from the first interaction message_linear weight (robust)
-    infer_channels = None
-    for k, v in sd.items():
-        if "message_linear.weights.0" in k:
-            infer_channels = int(v.shape[-1])
-            break
-    channels = int(th.get("channels", infer_channels or args.channels))
-    num_interaction = int(th.get("num_interaction", args.num_interaction))
-    correlation = int(th.get("correlation", args.correlation))
-    max_radius = float(th.get("max_radius", args.max_radius))
-    lmax = int(th.get("lmax", args.lmax))
+    architecture = resolve_checkpoint_build_architecture(
+        ck,
+        state_dict=sd,
+        fallback_channels=args.channels,
+        fallback_lmax=args.lmax,
+        fallback_max_ell=args.max_ell,
+        fallback_num_interaction=args.num_interaction,
+        fallback_correlation=args.correlation,
+        fallback_max_radius=args.max_radius,
+    )
+    channels = architecture["channels"]
+    num_interaction = architecture["num_interaction"]
+    correlation = architecture["correlation"]
+    max_radius = architecture["max_radius"]
+    lmax = architecture["lmax"]
     print(f"[residual] inferred channels={channels} interactions={num_interaction} "
-          f"correlation={correlation} max_radius={max_radius} lmax={lmax}")
+          f"correlation={correlation} max_radius={max_radius} lmax={lmax} "
+          f"state={state_source}")
 
     keys = ck.get("atomic_energy_keys", _DEFAULT_E0_KEYS)
     values = ck.get("atomic_energy_values", _DEFAULT_E0_VALUES)
@@ -160,14 +179,14 @@ def main(argv=None):
     from mace_ictc.cli.train import build_arg_parser
     parser = build_arg_parser()
     model_args = [
-        "--data-dir", args.data_dir,
+        "--data-dir", args.backbone_data_dir or args.data_dir,
         "--channels", str(channels),
         "--lmax", str(lmax),
-        "--max-ell", str(args.max_ell),
+        "--max-ell", str(architecture["max_ell"]),
         "--num-interaction", str(num_interaction),
         "--correlation", str(correlation),
-        "--function-type", "bessel",
-        "--product-backend", "ictd-bridge-u",
+        "--function-type", architecture["function_type"],
+        "--product-backend", architecture["product_backend"],
         "--max-radius", str(max_radius),
         "--long-range-dispersion-mode", "pairwise-c6" if args.mode == "c6" else "mbd-slq",
         "--dispersion-cutoff", str(args.dispersion_cutoff),
@@ -192,16 +211,33 @@ def main(argv=None):
     force_scale = float(args.force_scale) if args.force_scale > 0 else measured_force_scale
     print(f"[d3-delta] normalized label scales: energy={energy_scale:.6e} eV/atom "
           f"force={force_scale:.6e} eV/A")
-    ann = _avg_num_neighbors_from_h5(train_h5)
-    scale, shift = _atomic_inter_scale_shift_from_h5(
-        train_h5,
+    backbone_train_h5 = os.path.join(
+        args.backbone_data_dir or args.data_dir, "processed_train.h5"
+    )
+    fallback_ann = _avg_num_neighbors_from_h5(backbone_train_h5)
+    fallback_scale, fallback_shift = _atomic_inter_scale_shift_from_h5(
+        backbone_train_h5,
         atomic_energy_keys=keys,
         atomic_energy_values=values,
         scaling=m_args.scaling,
     )
+    statistics = resolve_checkpoint_model_statistics(
+        ck,
+        fallback_avg_num_neighbors=fallback_ann,
+        fallback_energy_output_scale=fallback_scale,
+        fallback_energy_output_shift=fallback_shift,
+    )
+    ann = statistics["avg_num_neighbors"]
+    scale = statistics["energy_output_scale"]
+    shift = statistics["energy_output_shift"]
     print(f"[residual] avg_num_neighbors={ann:.4f} scale={scale:.6f} shift={shift:.6f}")
     model = _bma(m_args, device, torch.float64, ann, scale, shift, keys)
-    model.load_state_dict(sd, strict=False)  # dispersion head starts fresh
+    load_checkpoint_model_state(
+        model,
+        sd,
+        allow_missing_prefixes=("dispersion.",),
+        allow_legacy_energy_output_buffers=not bool(get_arch_metadata(ck)),
+    )
     model.to(device)
 
     # ---- backbone-only twin (no dispersion) for residual computation ----
@@ -340,31 +376,80 @@ def main(argv=None):
                       flush=True)
         return run["loss"] / max(run["n"], 1)
 
+    train_h5_sha256 = _sha256(train_h5)
+    val_h5_sha256 = _sha256(val_h5)
+
+    def save_checkpoint(path, epoch, *, kind, val_loss):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ck2 = dict(ck)
+        ck2["e3trans_state_dict"] = model.state_dict()
+        ck2["epoch"] = int(epoch)
+        ck2["max_radius"] = max_radius
+        ck2["dispersion_cutoff"] = float(args.dispersion_cutoff)
+        ck2["dispersion_switch_start"] = float(args.dispersion_switch_start)
+        ck2["model_hyperparameters"] = build_dispersion_model_hyperparameters(
+            ck,
+            architecture,
+            dispersion_mode="pairwise-c6" if args.mode == "c6" else "mbd-slq",
+            dispersion_cutoff=args.dispersion_cutoff,
+            dispersion_switch_start=args.dispersion_switch_start,
+            avg_num_neighbors=ann,
+            energy_output_scale=scale,
+            energy_output_shift=shift,
+        )
+        ck2["training_hyperparameters"] = dict(th, **{
+            "residual_label_training": True,
+            "target_mode": "paired_d3_delta",
+            "checkpoint_kind": kind,
+            "validation_residual_loss": float(val_loss),
+            "explicit_dispersion_edges": True,
+            "used_explicit_dispersion_edges": not bool(args.disable_explicit_dispersion_edges),
+            "energy_label_scale_eV_per_atom": energy_scale,
+            "force_label_scale_eV_A": force_scale,
+            "center_energy_per_batch": bool(args.center_energy_per_batch),
+            "train_h5_sha256": train_h5_sha256,
+            "val_h5_sha256": val_h5_sha256,
+        })
+        torch.save(ck2, path)
+        print(f"saved {kind} -> {path}", flush=True)
+
+    preflight_loss = run_epoch(val_loader, training=False)
+    if not math.isfinite(preflight_loss):
+        raise FloatingPointError(f"non-finite preflight residual loss: {preflight_loss}")
+    print(f"[preflight] heldout_res_loss={preflight_loss:.6f}", flush=True)
+    if args.preflight_only:
+        print("[preflight] PASS; exiting before optimization", flush=True)
+        return
+
+    final_val_loss = preflight_loss
     for ep in range(args.epochs):
         tr = run_epoch(train_loader, training=True)
         va = run_epoch(val_loader, training=False)
+        if not math.isfinite(tr) or not math.isfinite(va):
+            raise FloatingPointError(
+                f"non-finite residual metric at epoch {ep}: train={tr} val={va}"
+            )
+        final_val_loss = va
         print(f"[epoch {ep}] train_res_loss={tr:.4f} val_res_loss={va:.4f}", flush=True)
+        if args.checkpoint_every > 0 and (ep + 1) % args.checkpoint_every == 0:
+            base = Path(args.checkpoint)
+            milestone = base.with_name(
+                f"{base.stem}_epoch{ep + 1:04d}{base.suffix}"
+            )
+            save_checkpoint(
+                milestone,
+                ep,
+                kind=f"milestone_epoch_{ep + 1}",
+                val_loss=va,
+            )
 
-    os.makedirs(os.path.dirname(os.path.abspath(args.checkpoint)), exist_ok=True)
-    ck2 = dict(ck)
-    ck2["e3trans_state_dict"] = model.state_dict()
-    ck2["epoch"] = args.epochs
-    ck2["max_radius"] = max_radius
-    ck2["dispersion_cutoff"] = float(args.dispersion_cutoff)
-    ck2["dispersion_switch_start"] = float(args.dispersion_switch_start)
-    ck2["training_hyperparameters"] = dict(th, **{
-        "residual_label_training": True,
-        "target_mode": "paired_d3_delta",
-        "explicit_dispersion_edges": True,
-        "used_explicit_dispersion_edges": not bool(args.disable_explicit_dispersion_edges),
-        "energy_label_scale_eV_per_atom": energy_scale,
-        "force_label_scale_eV_A": force_scale,
-        "center_energy_per_batch": bool(args.center_energy_per_batch),
-        "train_h5_sha256": _sha256(train_h5),
-        "val_h5_sha256": _sha256(val_h5),
-    })
-    torch.save(ck2, args.checkpoint)
-    print(f"saved -> {args.checkpoint}")
+    save_checkpoint(
+        args.checkpoint,
+        args.epochs,
+        kind="final",
+        val_loss=final_val_loss,
+    )
 
 
 if __name__ == "__main__":

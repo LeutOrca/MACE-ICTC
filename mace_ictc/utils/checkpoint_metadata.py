@@ -259,6 +259,227 @@ def get_arch_metadata(checkpoint: Mapping[str, Any] | None) -> dict[str, Any]:
     return arch_meta if isinstance(arch_meta, Mapping) else {}
 
 
+def _infer_interaction_layout(
+    state_dict: Mapping[str, Any],
+) -> tuple[int | None, int | None]:
+    interaction_indices: set[int] = set()
+    channels = None
+    interaction_pattern = re.compile(r"(?:^|\.)interactions\.(\d+)\.")
+    channel_pattern = re.compile(
+        r"(?:^|\.)interactions\.0\.message_linear\.weights\.0$"
+    )
+    for name, value in state_dict.items():
+        match = interaction_pattern.search(name)
+        if match:
+            interaction_indices.add(int(match.group(1)))
+        if channel_pattern.search(name) and hasattr(value, "shape") and len(value.shape) >= 1:
+            channels = int(value.shape[0])
+
+    if not interaction_indices:
+        return None, channels
+    depth = max(interaction_indices) + 1
+    if interaction_indices != set(range(depth)):
+        raise ValueError(
+            "checkpoint state_dict has a non-contiguous interaction layout: "
+            f"{sorted(interaction_indices)}"
+        )
+    return depth, channels
+
+
+def resolve_checkpoint_build_architecture(
+    checkpoint: Mapping[str, Any],
+    *,
+    state_dict: Mapping[str, Any] | None = None,
+    fallback_channels: int = 128,
+    fallback_lmax: int = 2,
+    fallback_max_ell: int = 2,
+    fallback_num_interaction: int = 2,
+    fallback_correlation: int = 3,
+    fallback_function_type: str = "bessel",
+    fallback_product_backend: str = "ictd-bridge-u",
+    fallback_max_radius: float = 5.0,
+    fallback_dtype: str = "float64",
+) -> dict[str, Any]:
+    """Resolve the small architecture contract used by benchmark rebuilds.
+
+    Complete ``model_hyperparameters`` are authoritative.  Historical
+    checkpoints without that block recover depth and channels from their
+    state dict, while the remaining fallbacks match the old benchmark CLI.
+    Declared depth/channel values are checked against the weights so an L=2
+    checkpoint cannot be silently rebuilt as L=1.
+    """
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError("Checkpoint must be a mapping.")
+    if state_dict is None:
+        state_dict, _ = get_checkpoint_e3_state_dict(checkpoint)
+
+    metadata = get_arch_metadata(checkpoint)
+    inferred_depth, inferred_channels = _infer_interaction_layout(state_dict)
+
+    declared_depth = metadata.get("num_interaction")
+    if declared_depth is not None and inferred_depth is not None:
+        if int(declared_depth) != inferred_depth:
+            raise ValueError(
+                f"checkpoint declares num_interaction={int(declared_depth)} but "
+                f"state_dict contains {inferred_depth} interaction layers"
+            )
+    declared_channels = metadata.get("irreps_output_conv_channels")
+    if declared_channels is not None and inferred_channels is not None:
+        if int(declared_channels) != inferred_channels:
+            raise ValueError(
+                "checkpoint declares irreps_output_conv_channels="
+                f"{int(declared_channels)} but state_dict contains {inferred_channels} channels"
+            )
+
+    lmax = int(metadata.get("lmax", fallback_lmax))
+    max_ell_raw = metadata.get("ictd_fix_edge_lmax")
+    return {
+        "channels": int(
+            declared_channels
+            if declared_channels is not None
+            else inferred_channels if inferred_channels is not None else fallback_channels
+        ),
+        "lmax": lmax,
+        "max_ell": int(fallback_max_ell if max_ell_raw is None else max_ell_raw),
+        "num_interaction": int(
+            declared_depth
+            if declared_depth is not None
+            else inferred_depth if inferred_depth is not None else fallback_num_interaction
+        ),
+        "correlation": int(metadata.get("save_contraction_order", fallback_correlation)),
+        "function_type": str(metadata.get("function_type", fallback_function_type)),
+        "product_backend": str(
+            metadata.get("ictd_fix_product_backend", fallback_product_backend)
+        ),
+        "max_radius": float(
+            checkpoint.get("max_radius", metadata.get("max_radius", fallback_max_radius))
+        ),
+        "dtype": str(checkpoint.get("dtype", metadata.get("dtype", fallback_dtype))).replace(
+            "torch.", ""
+        ),
+    }
+
+
+def load_checkpoint_model_state(
+    model: Any,
+    state_dict: Mapping[str, Any],
+    *,
+    allow_missing_prefixes: tuple[str, ...] = (),
+    allow_legacy_energy_output_buffers: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Load weights while keeping legacy compatibility narrow and auditable."""
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    missing = list(incompatible[0])
+    unexpected = list(incompatible[1])
+    allowed_exact: set[str] = set()
+    if allow_legacy_energy_output_buffers:
+        for name in ("energy_output_scale", "energy_output_shift"):
+            value = getattr(model, name, None)
+            if torch.is_tensor(value):
+                allowed_exact.add(name)
+
+    invalid_missing = [
+        name
+        for name in missing
+        if name not in allowed_exact
+        and not any(name.startswith(prefix) for prefix in allow_missing_prefixes)
+    ]
+    if invalid_missing or unexpected:
+        raise RuntimeError(
+            "checkpoint state mismatch: "
+            f"invalid missing={invalid_missing}, unexpected={unexpected}"
+        )
+    return missing, unexpected
+
+
+def resolve_checkpoint_model_statistics(
+    checkpoint: Mapping[str, Any],
+    *,
+    fallback_avg_num_neighbors: float,
+    fallback_energy_output_scale: float,
+    fallback_energy_output_shift: float,
+) -> dict[str, float]:
+    """Resolve non-weighted model statistics, using backbone-data fallbacks for legacy files."""
+    metadata = get_arch_metadata(checkpoint)
+    scale = (
+        1.0
+        if metadata.get("energy_output_scale_enabled") is False
+        else metadata.get("energy_output_scale", fallback_energy_output_scale)
+    )
+    shift = (
+        0.0
+        if metadata.get("energy_output_shift_enabled") is False
+        else metadata.get("energy_output_shift", fallback_energy_output_shift)
+    )
+    return {
+        "avg_num_neighbors": float(
+            metadata.get("avg_num_neighbors", fallback_avg_num_neighbors)
+        ),
+        "energy_output_scale": float(scale),
+        "energy_output_shift": float(shift),
+    }
+
+
+def build_dispersion_model_hyperparameters(
+    checkpoint: Mapping[str, Any],
+    architecture: Mapping[str, Any],
+    *,
+    dispersion_mode: str,
+    dispersion_cutoff: float,
+    dispersion_switch_start: float,
+    avg_num_neighbors: float | None = None,
+    energy_output_scale: float | None = None,
+    energy_output_shift: float | None = None,
+    mbd_operator_backend: str = "edge_sparse",
+) -> dict[str, Any]:
+    """Return checkpoint metadata describing the model that was actually built."""
+    from mace_ictc.models.dispersion import (
+        dispersion_deployment_graph_rule,
+        dispersion_train_deploy_graph_compatibility,
+        dispersion_training_graph_rule,
+    )
+
+    metadata = dict(get_arch_metadata(checkpoint))
+    metadata.update(
+        {
+            "dtype": str(architecture["dtype"]),
+            "irreps_output_conv_channels": int(architecture["channels"]),
+            "lmax": int(architecture["lmax"]),
+            "ictd_fix_edge_lmax": int(architecture["max_ell"]),
+            "num_interaction": int(architecture["num_interaction"]),
+            "save_contraction_order": int(architecture["correlation"]),
+            "function_type": str(architecture["function_type"]),
+            "ictd_fix_product_backend": str(architecture["product_backend"]),
+            "max_radius": float(architecture["max_radius"]),
+            "long_range_dispersion": dispersion_mode != "none",
+            "long_range_dispersion_mode": str(dispersion_mode),
+            "dispersion_cutoff": float(dispersion_cutoff),
+            "dispersion_switch_start": float(dispersion_switch_start),
+            "mbd_operator_backend": str(mbd_operator_backend),
+            "dispersion_training_graph_rule": dispersion_training_graph_rule(
+                dispersion_mode, mbd_operator_backend=mbd_operator_backend
+            ),
+            "dispersion_deployment_graph_rule": dispersion_deployment_graph_rule(
+                dispersion_mode, mbd_operator_backend=mbd_operator_backend
+            ),
+            "dispersion_train_deploy_graph_compatibility": (
+                dispersion_train_deploy_graph_compatibility(
+                    dispersion_mode, mbd_operator_backend=mbd_operator_backend
+                )
+            ),
+        }
+    )
+    if avg_num_neighbors is not None:
+        metadata["avg_num_neighbors"] = float(avg_num_neighbors)
+    if energy_output_scale is not None:
+        metadata["energy_output_scale_enabled"] = True
+        metadata["energy_output_scale"] = float(energy_output_scale)
+    if energy_output_shift is not None:
+        metadata["energy_output_shift_enabled"] = True
+        metadata["energy_output_shift"] = float(energy_output_shift)
+    return metadata
+
+
 def normalize_tensor_product_mode_name(mode: Any) -> str:
     return str(mode or DEFAULT_MODEL_ARCHITECTURE["tensor_product_mode"])
 

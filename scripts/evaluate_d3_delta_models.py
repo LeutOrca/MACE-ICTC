@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from ase.io import read
 
-sys.path.insert(0, "scripts")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evaluate_remote_force_models import load_calculator
 
 
@@ -51,6 +51,25 @@ def ratio(prediction: np.ndarray, reference: np.ndarray) -> float:
     return float(np.median(np.abs(prediction[mask]) / np.abs(reference[mask])))
 
 
+def force_response_metrics(
+    prediction: np.ndarray, reference: np.ndarray
+) -> dict[str, float]:
+    predicted_norm = float(np.linalg.norm(prediction))
+    reference_norm = float(np.linalg.norm(reference))
+    norm_product = predicted_norm * reference_norm
+    cosine = (
+        float(np.dot(prediction.ravel(), reference.ravel()) / norm_product)
+        if norm_product >= 1.0e-20
+        else float("nan")
+    )
+    return {
+        "reference_force_norm": reference_norm,
+        "predicted_force_norm": predicted_norm,
+        "force_response_ratio": predicted_norm / max(reference_norm, 1.0e-20),
+        "force_response_cosine": cosine,
+    }
+
+
 def layer_normal(forces: np.ndarray, positions: np.ndarray) -> float:
     upper = positions[:, 2] > np.median(positions[:, 2])
     return float(0.5 * (forces[upper, 2].mean() - forces[~upper, 2].mean()))
@@ -67,14 +86,47 @@ def checkpoint_map(checkpoint_dir: Path, training_job: str) -> dict[str, Path]:
     return output
 
 
+def parse_named_path(value: str) -> tuple[str, Path]:
+    if "=" not in value:
+        raise argparse.ArgumentTypeError("Use LABEL=/absolute/checkpoint.pth")
+    label, path = value.split("=", 1)
+    if not label or not path:
+        raise argparse.ArgumentTypeError("Use LABEL=/absolute/checkpoint.pth")
+    return label, Path(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--checkpoint-dir", type=Path, required=True)
-    parser.add_argument("--training-job", required=True)
+    parser.add_argument("--checkpoint-dir", type=Path)
+    parser.add_argument("--training-job")
+    parser.add_argument(
+        "--model-checkpoint",
+        action="append",
+        type=parse_named_path,
+        help="Focused mode: repeat LABEL=/absolute/checkpoint.pth; skips paper controls.",
+    )
     parser.add_argument("--backbone-checkpoint", type=Path, required=True)
+    parser.add_argument("--backbone-data-dir", type=Path,
+                        help="training-data directory for a legacy backbone without statistics metadata")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+
+    focused_mode = bool(args.model_checkpoint)
+    if focused_mode:
+        if args.checkpoint_dir is not None or args.training_job is not None:
+            parser.error(
+                "--model-checkpoint cannot be combined with --checkpoint-dir/--training-job"
+            )
+        models = dict(args.model_checkpoint)
+        if len(models) != len(args.model_checkpoint):
+            parser.error("duplicate --model-checkpoint label")
+    else:
+        if args.checkpoint_dir is None or args.training_job is None:
+            parser.error(
+                "legacy paper mode requires --checkpoint-dir and --training-job"
+            )
+        models = checkpoint_map(args.checkpoint_dir, args.training_job)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     frames = list(read(args.data_dir / "frames_heldout33.xyz", index=":", format="extxyz"))
@@ -87,15 +139,22 @@ def main() -> None:
         atoms.info["sep"] = float(row["sep"])
 
     backbone = load_calculator(
-        "short_range", args.backbone_checkpoint, device, data_dir=args.data_dir,
-        channels=128, num_interaction=2, correlation=3,
+        "short_range",
+        args.backbone_checkpoint,
+        device,
+        data_dir=args.backbone_data_dir or args.data_dir,
     )
-    models = checkpoint_map(args.checkpoint_dir, args.training_job)
-    report = {"schema": "mace-ictc-d3delta-acceptance-v1", "models": {}}
+    report = {
+        "schema": (
+            "mace-ictc-d3delta-focused-v1"
+            if focused_mode
+            else "mace-ictc-d3delta-acceptance-v1"
+        ),
+        "models": {},
+    }
     for label, checkpoint in models.items():
         calculator = load_calculator(
             "pairwise_c6", checkpoint, device, data_dir=args.data_dir,
-            channels=128, num_interaction=2, correlation=3,
         )
         calculator.dispersion_radius = 12.0
         predictions = []
@@ -144,11 +203,18 @@ def main() -> None:
                 "pred_normal_force_eV_A": pred_normal.tolist(),
             }
         values = list(per_source.values())
+        reference_force = np.concatenate(
+            [item["ref_force"].reshape(-1, 3) for item in predictions], axis=0
+        )
+        predicted_force = np.concatenate(
+            [item["pred_force"].reshape(-1, 3) for item in predictions], axis=0
+        )
         aggregate = {
             "median_direction_rate": float(np.median([value["normal_force_direction_rate"] for value in values])),
             "median_spearman": float(np.median([value["normal_force_spearman"] for value in values])),
             "median_ratio": float(np.median([value["normal_force_ratio"] for value in values])),
             "atomic_force_rmse_eV_A": float(np.sqrt(np.mean(np.square(np.concatenate(all_force_error))))),
+            **force_response_metrics(predicted_force, reference_force),
         }
         aggregate["individual_gate_pass"] = bool(
             aggregate["median_direction_rate"] >= 0.90
@@ -162,21 +228,34 @@ def main() -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    main_labels = ("seed0", "seed1", "seed2")
-    seeds_pass = all(report["models"][label]["aggregate"]["individual_gate_pass"] for label in main_labels)
-    learned_rmse = float(np.median([report["models"][label]["aggregate"]["atomic_force_rmse_eV_A"] for label in main_labels]))
-    shuffle_pass = report["models"]["shuffle"]["aggregate"]["individual_gate_pass"]
-    prior_rmse = report["models"]["fixed-prior"]["aggregate"]["atomic_force_rmse_eV_A"]
-    report["gate"] = {
-        "three_seeds_pass": seeds_pass,
-        "shuffle_control_fails": not shuffle_pass,
-        "learned_force_rmse_better_than_fixed_prior": learned_rmse < prior_rmse,
-    }
-    report["gate"]["paper_gate_pass"] = all(report["gate"].values())
+    if focused_mode:
+        physical_pass = {
+            label: bool(
+                0.5 <= model_report["aggregate"]["force_response_ratio"] <= 2.0
+                and model_report["aggregate"]["force_response_cosine"] >= 0.8
+            )
+            for label, model_report in report["models"].items()
+        }
+        report["gate"] = {
+            "physical_response_pass_by_model": physical_pass,
+            "all_models_physical_response_pass": all(physical_pass.values()),
+        }
+    else:
+        main_labels = ("seed0", "seed1", "seed2")
+        seeds_pass = all(report["models"][label]["aggregate"]["individual_gate_pass"] for label in main_labels)
+        learned_rmse = float(np.median([report["models"][label]["aggregate"]["atomic_force_rmse_eV_A"] for label in main_labels]))
+        shuffle_pass = report["models"]["shuffle"]["aggregate"]["individual_gate_pass"]
+        prior_rmse = report["models"]["fixed-prior"]["aggregate"]["atomic_force_rmse_eV_A"]
+        report["gate"] = {
+            "three_seeds_pass": seeds_pass,
+            "shuffle_control_fails": not shuffle_pass,
+            "learned_force_rmse_better_than_fixed_prior": learned_rmse < prior_rmse,
+        }
+        report["gate"]["paper_gate_pass"] = all(report["gate"].values())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["gate"], indent=2))
-    if not report["gate"]["paper_gate_pass"]:
+    if not focused_mode and not report["gate"]["paper_gate_pass"]:
         raise SystemExit(2)
 
 
