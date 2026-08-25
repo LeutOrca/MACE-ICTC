@@ -165,6 +165,8 @@ class MFFTorchEngine {
   bool aoti_fallback_warned_ = false;
   bool aoti_combined_warned_ = false;
   bool aoti_takes_dispersion_edges_arg_ = false;
+  bool aoti_takes_total_charge_arg_ = false;
+  double aoti_total_charge_ = 0.0;
   bool aoti_reload_warned_ = false;
   std::string aoti_package_path_;
   bool loaded_ = false;

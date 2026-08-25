@@ -32,5 +32,23 @@ checkpoint/
 *.log
 !benchmarks/paper/**/*.log
 
+# Local datasets, experiment outputs, and cluster scratch files.
+# These must live OUTSIDE this repository (2026-08-17 cleanup):
+#   data/mace-ictc, data/mace-ictc-test, data/electrostatic-benchmark-20260805,
+#   data/dispersion-benchmark-20260817, electrostatic-benchmark-20260805/,
+#   dispersion-benchmark-20260817/, archive/, workspace/
+# The patterns below only guard against accidental in-repo recreation.
+/0-data/
+/00-test-data/
+/2-analysis/
+/artifacts/
+/debug/
+/diagnostics/
+/logs/
+/slurm-*.out
+/stdout
+/*.patch
+scripts/*.pre-*
+
 # OS
 .DS_Store

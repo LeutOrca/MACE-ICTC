@@ -540,6 +540,8 @@ void MFFTorchEngine::load_single_core_file(const std::string& core_pt_path) {
     have_ts_fallback_ = false;
     aoti_fallback_warned_ = false;
     aoti_takes_dispersion_edges_arg_ = false;
+    aoti_takes_total_charge_arg_ = false;
+    aoti_total_charge_ = 0.0;
     aoti_reload_warned_ = false;
     {
       std::ifstream mf(core_pt_path + ".meta");
@@ -553,6 +555,12 @@ void MFFTorchEngine::load_single_core_file(const std::string& core_pt_path) {
           mf >> flag;
           aoti_takes_dispersion_edges_arg_ = (flag != 0);
         }
+        else if (key == "total_charge_arg") {
+          int flag = 0;
+          mf >> flag;
+          aoti_takes_total_charge_arg_ = (flag != 0);
+        }
+        else if (key == "total_charge") mf >> aoti_total_charge_;
         else { std::string rest; std::getline(mf, rest); }
       }
       if (!fb.empty()) {
@@ -677,6 +685,8 @@ void MFFTorchEngine::load_single_core_file(const std::string& core_pt_path) {
   core_requires_external_tensor_ = false;
   core_takes_dispersion_edges_arg_ = false;
   aoti_takes_dispersion_edges_arg_ = false;
+  aoti_takes_total_charge_arg_ = false;
+  aoti_total_charge_ = 0.0;
   core_takes_fidelity_arg_ = false;
   core_requires_runtime_fidelity_ = false;
   external_tensor_irrep_.clear();
@@ -1344,7 +1354,8 @@ MFFOutputs MFFTorchEngine::run_aoti(
     const torch::Tensor& dispersion_edge_dst,
     const torch::Tensor& dispersion_edge_shifts) {
 #if MFF_HAS_AOTI
-  // Training-signature inputs: (pos, A, batch, edge_src, edge_dst, edge_shifts, cell)
+  // Training-signature inputs: (pos, A, batch, edge_src, edge_dst, edge_shifts, cell,
+  // total_charge). Legacy packages without `total_charge_arg 1` retain the seven-input ABI.
   // or, for MBD/SLQ-MBD exports, the same plus (dispersion_edge_src, dispersion_edge_dst,
   // dispersion_edge_shifts).
   // The .pt2 computes edge_vec internally and returns (atom_energy[N,1], force[N,3] = -dE/dpos)
@@ -1361,7 +1372,8 @@ MFFOutputs MFFTorchEngine::run_aoti(
     batch_in = torch::cat({buf_batch_, torch::zeros({k}, buf_batch_.options())}, 0);
   }
   std::vector<at::Tensor> inputs;
-  inputs.reserve(aoti_takes_dispersion_edges_arg_ ? 10 : 7);
+  inputs.reserve((aoti_takes_dispersion_edges_arg_ ? 10 : 7) +
+                 (aoti_takes_total_charge_arg_ ? 1 : 0));
   inputs.push_back(pos_in);
   inputs.push_back(A_in);
   inputs.push_back(batch_in);
@@ -1369,6 +1381,9 @@ MFFOutputs MFFTorchEngine::run_aoti(
   inputs.push_back(edge_dst);
   inputs.push_back(edge_shifts);
   inputs.push_back(cell);
+	  if (aoti_takes_total_charge_arg_) {
+	    inputs.push_back(torch::full({1}, aoti_total_charge_, pos0.options()));
+	  }
 	  if (aoti_takes_dispersion_edges_arg_) {
 	    inputs.push_back(dispersion_edge_src);
 	    inputs.push_back(dispersion_edge_dst);

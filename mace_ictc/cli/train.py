@@ -345,6 +345,7 @@ def build_baseline_model(
     energy_output_scale_enabled: bool = False,
     energy_output_shift: float = 0.0,
     energy_output_shift_enabled: bool = False,
+    total_charge_conditioning: bool = False,
     long_range_mode: str = "none",
     long_range_boundary: str = "periodic",
     long_range_reciprocal_backend: str = "direct_kspace",
@@ -364,6 +365,7 @@ def build_baseline_model(
     long_range_multipole_gate_init: float = 0.1,
     long_range_dispersion_mode: str = "none",
     dispersion_cutoff: float = 8.0,
+    dispersion_switch_start: float = 0.0,
     dispersion_max_num_neighbors: int | None = None,
     dispersion_neighbor_method: str = "auto",
     dispersion_bruteforce_threshold: int = 1024,
@@ -421,6 +423,7 @@ def build_baseline_model(
         energy_output_scale_enabled=energy_output_scale_enabled,
         energy_output_shift=energy_output_shift,
         energy_output_shift_enabled=energy_output_shift_enabled,
+        total_charge_conditioning=total_charge_conditioning,
         long_range_mode=long_range_mode,
         long_range_boundary=long_range_boundary,
         long_range_reciprocal_backend=long_range_reciprocal_backend,
@@ -440,6 +443,7 @@ def build_baseline_model(
         long_range_multipole_gate_init=long_range_multipole_gate_init,
         long_range_dispersion_mode=long_range_dispersion_mode,
         dispersion_cutoff=dispersion_cutoff,
+        dispersion_switch_start=dispersion_switch_start,
         dispersion_max_num_neighbors=dispersion_max_num_neighbors,
         dispersion_neighbor_method=dispersion_neighbor_method,
         dispersion_bruteforce_threshold=dispersion_bruteforce_threshold,
@@ -465,6 +469,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Directory holding processed_<prefix>.h5 (built by preprocessing).")
     ap.add_argument("--train-prefix", default="train")
     ap.add_argument("--val-prefix", default="val")
+    ap.add_argument("--energy-unit-label", default="eV",
+                    help="Display-only energy unit used by eval-only output (for example kcal/mol).")
+    ap.add_argument("--final-checkpoint", default=None,
+                    help="Optional path for the final-epoch checkpoint; --checkpoint remains best-validation.")
     # architecture
     ap.add_argument("--channels", type=int, default=64)
     ap.add_argument("--lmax", type=int, default=2)
@@ -514,8 +522,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # optional reciprocal-space long-range correction
     ap.add_argument("--long-range-mode", default="none", choices=["none", "reciprocal-spectral-v1"],
                     help="Optional scalar reciprocal-space long-range correction. Off by default.")
-    ap.add_argument("--long-range-boundary", default="periodic", choices=["periodic", "slab"],
-                    help="Boundary for reciprocal long-range mode. direct_kspace requires periodic.")
+    ap.add_argument("--long-range-boundary", default="periodic", choices=["nonperiodic", "periodic", "slab"],
+                    help="Boundary for long-range electrostatics. nonperiodic uses vacuum direct Coulomb.")
+    ap.add_argument("--total-charge-conditioning", action="store_true",
+                    help="Condition the shared local backbone on canonical per-graph total_charge.")
     ap.add_argument("--long-range-reciprocal-backend", default="direct_kspace", choices=["direct_kspace", "mesh_fft"],
                     help="direct_kspace keeps the long-range energy in the exported core; mesh_fft can export latent sources.")
     ap.add_argument("--long-range-kmax", type=int, default=2,
@@ -539,7 +549,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--long-range-mesh-fft-full-ewald", action="store_true",
                     help="Use full-Ewald-style mesh FFT correction terms for mesh_fft.")
     ap.add_argument("--long-range-max-multipole-l", type=int, default=0,
-                    help="Maximum learned multipole rank emitted for mesh_fft reciprocal long-range export.")
+                    help="Maximum learned multipole rank (direct vacuum or mesh-FFT reciprocal electrostatics).")
     ap.add_argument("--long-range-multipole-gate-init", type=float, default=0.1,
                     help="Initial value of the multipole long-range gentle-start gate (a learnable scalar that "
                          "multiplies the emitted q/mu/Q sources). The reciprocal energy is quadratic in the sources, "
@@ -557,6 +567,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dispersion-cutoff", type=float, default=8.0,
                     help="Cutoff (A) for the long-range dispersion neighbor list. ~8 gives ~5%% MBD-energy "
                          "convergence (energy decays ~1/r^6). Use 0 to reuse the input edge list.")
+    ap.add_argument("--dispersion-switch-start", type=float, default=0.0,
+                    help="Start (A) of the C2 dispersion switching interval. 0 disables switching; "
+                         "when enabled it must be smaller than --dispersion-cutoff.")
     ap.add_argument("--dispersion-max-num-neighbors", type=int, default=0,
                     help="Optional max neighbors per atom for torch_cluster dispersion radius search. "
                          "0 estimates a conservative cap from density and cutoff.")
@@ -618,6 +631,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--optimizer", default="adamw", choices=["adamw", "adam"])
     ap.add_argument("--optimizer-param-groups", default="flat", choices=["flat", "mace"],
                     help="Use flat AdamW groups or MACE-style decay/no-decay module groups.")
+    ap.add_argument("--dispersion-lr", type=float, default=None,
+                    help="Separate learning rate for the long-range dispersion module "
+                         "(parameters under ``dispersion.*``). Default: same as --lr.")
     ap.add_argument("--adam-beta1", type=float, default=0.9)
     ap.add_argument("--adam-beta2", type=float, default=0.999)
     ap.add_argument("--adam-eps", type=float, default=1e-8)
@@ -742,7 +758,11 @@ def _override_args_from_checkpoint(args):
         "lmax": "lmax",
         "num_interaction": "num_interaction",
         "save_contraction_order": "correlation",
-        "embedding_dim": "channels",
+        # ``embedding_dim`` is the species-embedding width (historically 16),
+        # not the equivariant hidden channel count.  Some checkpoints contain
+        # both fields; restoring it as ``channels`` silently rebuilds a narrow
+        # model and makes eval-only strict loading fail.
+        "irreps_output_conv_channels": "channels",
         "max_radius": "max_radius",
         "ictd_fix_readout_hidden_channels": "readout_hidden_channels",
         "ictd_fix_product_backend": "product_backend",
@@ -865,8 +885,8 @@ def main(argv=None):
             "e3nn-folded product path."
         )
     if args.long_range_mode != "none":
-        if args.long_range_reciprocal_backend == "direct_kspace" and args.long_range_boundary != "periodic":
-            raise ValueError("--long-range-reciprocal-backend direct_kspace requires --long-range-boundary periodic")
+        if args.long_range_boundary == "slab" and args.long_range_reciprocal_backend != "mesh_fft":
+            raise ValueError("--long-range-boundary slab requires --long-range-reciprocal-backend mesh_fft")
         if args.long_range_kmax < 0:
             raise ValueError("--long-range-kmax must be >= 0")
         if args.long_range_mesh_size <= 0:
@@ -878,12 +898,17 @@ def main(argv=None):
         if args.long_range_max_multipole_l > args.lmax:
             raise ValueError("--long-range-max-multipole-l must be <= --lmax")
         if args.long_range_max_multipole_l > 0:
-            if args.long_range_reciprocal_backend != "mesh_fft":
-                raise ValueError("--long-range-max-multipole-l > 0 requires --long-range-reciprocal-backend mesh_fft")
-            if not args.long_range_mesh_fft_full_ewald:
-                raise ValueError("--long-range-max-multipole-l > 0 requires --long-range-mesh-fft-full-ewald")
+            if args.long_range_boundary != "nonperiodic":
+                if args.long_range_reciprocal_backend != "mesh_fft":
+                    raise ValueError("periodic multipoles require --long-range-reciprocal-backend mesh_fft")
+                if not args.long_range_mesh_fft_full_ewald:
+                    raise ValueError("periodic multipoles require --long-range-mesh-fft-full-ewald")
     if args.long_range_dispersion_mode != "none" and args.dispersion_cutoff < 0:
         raise ValueError("--dispersion-cutoff must be >= 0")
+    if args.dispersion_switch_start < 0:
+        raise ValueError("--dispersion-switch-start must be >= 0")
+    if args.dispersion_switch_start > 0 and args.dispersion_cutoff <= args.dispersion_switch_start:
+        raise ValueError("--dispersion-cutoff must be > --dispersion-switch-start when switching is enabled")
     if int(args.dispersion_max_num_neighbors) < 0:
         raise ValueError("--dispersion-max-num-neighbors must be >= 0")
     if int(args.dispersion_bruteforce_threshold) < 0:
@@ -954,6 +979,7 @@ def main(argv=None):
         energy_output_scale_enabled=energy_output_scale_enabled,
         energy_output_shift=shift,
         energy_output_shift_enabled=energy_output_shift_enabled,
+        total_charge_conditioning=bool(args.total_charge_conditioning),
         long_range_mode=args.long_range_mode,
         long_range_boundary=args.long_range_boundary,
         long_range_reciprocal_backend=args.long_range_reciprocal_backend,
@@ -973,6 +999,7 @@ def main(argv=None):
         long_range_multipole_gate_init=args.long_range_multipole_gate_init,
         long_range_dispersion_mode=args.long_range_dispersion_mode,
         dispersion_cutoff=args.dispersion_cutoff,
+        dispersion_switch_start=args.dispersion_switch_start,
         dispersion_max_num_neighbors=(
             int(args.dispersion_max_num_neighbors) if int(args.dispersion_max_num_neighbors) > 0 else None
         ),
@@ -1089,6 +1116,7 @@ def main(argv=None):
         energy_output_scale=float(scale),
         energy_output_shift_enabled=bool(energy_output_shift_enabled),
         energy_output_shift=float(shift),
+        total_charge_conditioning=bool(args.total_charge_conditioning),
         long_range_mode=args.long_range_mode,
         long_range_boundary=args.long_range_boundary,
         long_range_neutralize=bool(args.long_range_neutralize),
@@ -1109,6 +1137,7 @@ def main(argv=None):
         long_range_dispersion_mode=args.long_range_dispersion_mode,
         long_range_dispersion=bool(args.long_range_dispersion_mode != "none"),
         dispersion_cutoff=float(args.dispersion_cutoff),
+        dispersion_switch_start=float(args.dispersion_switch_start),
         dispersion_max_num_neighbors=(
             int(args.dispersion_max_num_neighbors) if int(args.dispersion_max_num_neighbors) > 0 else None
         ),
@@ -1135,6 +1164,7 @@ def main(argv=None):
         atomic_energy_keys=aek, atomic_energy_values=aev,
         learning_rate=args.lr, min_learning_rate=args.min_lr, weight_decay=args.weight_decay,
         optimizer_type=args.optimizer, optimizer_param_groups=args.optimizer_param_groups,
+        dispersion_lr=args.dispersion_lr,
         adam_beta1=args.adam_beta1, adam_beta2=args.adam_beta2,
         adam_eps=args.adam_eps, amsgrad=args.amsgrad, lr_scheduler=args.lr_scheduler,
         warmup_batches=args.warmup_batches, warmup_start_ratio=args.warmup_start_ratio,
@@ -1171,12 +1201,16 @@ def main(argv=None):
         va = trainer._val_pass()
         print(f"[EVAL-ONLY] ckpt={args.resume_checkpoint}\n"
               f"  val total_loss={va['total_loss']:.4f}\n"
-              f"  RMSE: Frmse={va['force_rmse']:.4f} eV/A   Ermse={va['energy_rmse_avg']:.4f} eV/atom\n"
-              f"  MAE:  Fmae={va['force_mae']:.4f} eV/A   Emae={va['energy_mae_avg']:.4f} eV/atom",
+              f"  RMSE: Frmse={va['force_rmse']:.4f} {args.energy_unit_label}/A   "
+              f"Ermse={va['energy_rmse_avg']:.4f} {args.energy_unit_label}/atom\n"
+              f"  MAE:  Fmae={va['force_mae']:.4f} {args.energy_unit_label}/A   "
+              f"Emae={va['energy_mae_avg']:.4f} {args.energy_unit_label}/atom",
               flush=True)
         return
     try:
         best = trainer.fit(start_epoch=start_epoch)
+        if args.final_checkpoint and ddp_info["is_main"]:
+            trainer.save_checkpoint(args.final_checkpoint, epoch=max(args.epochs - 1, start_epoch - 1))
         logging.info("done. best loss = %.6f. checkpoint -> %s", best, args.checkpoint)
         if ddp_info["enabled"] and dist.is_initialized():
             dist.barrier()

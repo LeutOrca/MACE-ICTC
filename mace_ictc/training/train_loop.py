@@ -27,6 +27,10 @@ so each size-bucket is exactly one fixed shape = one compile.
 Node padding (``pad_nodes_to_max`` / bucketing) is a numeric no-op: dummy edges get
 length >> max_radius (masked by the model), and ``atom_mask`` zeros dummy atoms in the
 energy sum and excludes them from the loss denominators.
+
+An optional per-atom ``force_mask`` excludes fixed atoms only from force losses and
+force metrics. It intentionally leaves energy sums, neighbors, and electrostatic
+sources unchanged.
 """
 
 from __future__ import annotations
@@ -92,6 +96,7 @@ class ForceTrainer:
         weight_decay: float = 0.0,
         optimizer_type: str = "adamw",
         optimizer_param_groups: str = "flat",
+        dispersion_lr: float | None = None,
         adam_beta1: float = 0.9,
         adam_beta2: float = 0.999,
         adam_eps: float = 1e-8,
@@ -173,6 +178,7 @@ class ForceTrainer:
         self.weight_decay = float(weight_decay)
         self.optimizer_type = str(optimizer_type).lower()
         self.optimizer_param_groups = str(optimizer_param_groups or "flat").lower().replace("_", "-")
+        self.dispersion_lr = float(dispersion_lr) if dispersion_lr is not None else 0.0
         if self.optimizer_param_groups not in {"flat", "mace"}:
             raise ValueError("optimizer_param_groups must be 'flat' or 'mace'")
         self.adam_beta1 = float(adam_beta1)
@@ -368,6 +374,7 @@ class ForceTrainer:
             "interactions_no_decay": {"params": [], "weight_decay": 0.0, "lr": lr},
             "products": {"params": [], "weight_decay": weight_decay, "lr": lr},
             "readouts": {"params": [], "weight_decay": 0.0, "lr": lr},
+            "dispersion": {"params": [], "weight_decay": 0.0, "lr": self.dispersion_lr or lr},
             "other_no_decay": {"params": [], "weight_decay": 0.0, "lr": lr},
         }
         seen: set[int] = set()
@@ -389,6 +396,8 @@ class ForceTrainer:
                     key = "interactions_no_decay"
                 else:
                     key = "interactions_decay"
+            elif name.startswith("dispersion."):
+                key = "dispersion"
             else:
                 key = "other_no_decay"
             groups[key]["params"].append(param)
@@ -401,6 +410,20 @@ class ForceTrainer:
         else:
             params = list(self.model.parameters())
             base_weight_decay = weight_decay
+            if self.dispersion_lr > 0.0 and self.dispersion_lr != lr:
+                split = {"base": [], "dispersion": []}
+                seen: set[int] = set()
+                for name, param in self.model.named_parameters():
+                    if not param.requires_grad or id(param) in seen:
+                        continue
+                    seen.add(id(param))
+                    key = "dispersion" if name.startswith("dispersion.") else "base"
+                    split[key].append(param)
+                params = [
+                    dict(name="base", params=split["base"], lr=lr, weight_decay=weight_decay),
+                    dict(name="dispersion", params=split["dispersion"], lr=self.dispersion_lr,
+                         weight_decay=0.0),
+                ]
         kind = str(optimizer_type).lower()
         common = dict(lr=lr, betas=(self.adam_beta1, self.adam_beta2), eps=self.adam_eps,
                       weight_decay=base_weight_decay, amsgrad=bool(amsgrad))
@@ -542,6 +565,7 @@ class ForceTrainer:
         edge_dst,
         edge_shifts,
         cell,
+        total_charge,
         strain=None,
         dispersion_edge_src=None,
         dispersion_edge_dst=None,
@@ -579,6 +603,7 @@ class ForceTrainer:
                     edge_dst,
                     edge_shifts,
                     cell,
+                    total_charge,
                     dispersion_edge_src,
                     dispersion_edge_dst,
                     dispersion_edge_shifts,
@@ -597,6 +622,7 @@ class ForceTrainer:
                         edge_dst,
                         edge_shifts,
                         cell_in,
+                        total_charge=total_charge,
                         dispersion_edge_src=dispersion_edge_src,
                         dispersion_edge_dst=dispersion_edge_dst,
                         dispersion_edge_shifts=dispersion_edge_shifts,
@@ -608,14 +634,17 @@ class ForceTrainer:
                 return compute_fn
 
             if stress:
-                def compute_fn(pos, strain, A, batch_idx, edge_src, edge_dst, edge_shifts, cell):
+                def compute_fn(pos, strain, A, batch_idx, edge_src, edge_dst, edge_shifts, cell, total_charge):
                     p = pos.detach().requires_grad_(True)
                     s = strain.detach().requires_grad_(True)
                     sym = 0.5 * (s + s.transpose(-1, -2))
                     defo = torch.eye(3, dtype=p.dtype, device=p.device) + sym  # [B,3,3]
                     pos_in = torch.einsum("ni,nij->nj", p, defo[batch_idx])
                     cell_in = torch.bmm(cell, defo)
-                    e_atom = model(pos_in, A, batch_idx, edge_src, edge_dst, edge_shifts, cell_in)
+                    e_atom = model(
+                        pos_in, A, batch_idx, edge_src, edge_dst, edge_shifts, cell_in,
+                        total_charge=total_charge,
+                    )
                     if isinstance(e_atom, tuple):
                         e_atom = e_atom[0]
                     g = torch.autograd.grad(e_atom.sum(), [p, s], create_graph=training)
@@ -631,6 +660,7 @@ class ForceTrainer:
                     edge_dst,
                     edge_shifts,
                     cell,
+                    total_charge,
                     dispersion_edge_src,
                     dispersion_edge_dst,
                     dispersion_edge_shifts,
@@ -644,6 +674,7 @@ class ForceTrainer:
                         edge_dst,
                         edge_shifts,
                         cell,
+                        total_charge=total_charge,
                         dispersion_edge_src=dispersion_edge_src,
                         dispersion_edge_dst=dispersion_edge_dst,
                         dispersion_edge_shifts=dispersion_edge_shifts,
@@ -654,9 +685,12 @@ class ForceTrainer:
                     return e_atom, grad
                 return compute_fn
 
-            def compute_fn(pos, A, batch_idx, edge_src, edge_dst, edge_shifts, cell):
+            def compute_fn(pos, A, batch_idx, edge_src, edge_dst, edge_shifts, cell, total_charge):
                 p = pos.detach().requires_grad_(True)
-                e_atom = model(p, A, batch_idx, edge_src, edge_dst, edge_shifts, cell)
+                e_atom = model(
+                    p, A, batch_idx, edge_src, edge_dst, edge_shifts, cell,
+                    total_charge=total_charge,
+                )
                 if isinstance(e_atom, tuple):
                     e_atom = e_atom[0]
                 # E_per_atom.sum() == E_mean.sum() (the per-type offset is pos-independent),
@@ -666,9 +700,9 @@ class ForceTrainer:
             return compute_fn
 
         if stress:
-            example_inputs = (pos, strain, A, batch_idx, edge_src, edge_dst, edge_shifts, cell)
+            example_inputs = (pos, strain, A, batch_idx, edge_src, edge_dst, edge_shifts, cell, total_charge)
         else:
-            example_inputs = (pos, A, batch_idx, edge_src, edge_dst, edge_shifts, cell)
+            example_inputs = (pos, A, batch_idx, edge_src, edge_dst, edge_shifts, cell, total_charge)
         if has_dispersion_edges:
             example_inputs = example_inputs + (dispersion_edge_src, dispersion_edge_dst, dispersion_edge_shifts)
         compiled = self._makefx_cache.get(
@@ -964,6 +998,7 @@ class ForceTrainer:
         edge_dst,
         edge_shifts,
         cell,
+        total_charge,
         dispersion_edges,
     ):
         num_mol = cell.shape[0]
@@ -981,6 +1016,7 @@ class ForceTrainer:
             edge_dst,
             edge_shifts,
             cell_in,
+            total_charge=total_charge,
             **self._model_dispersion_kwargs(dispersion_edges),
         )
         E_per_atom = out[0] if isinstance(out, tuple) else out
@@ -994,6 +1030,11 @@ class ForceTrainer:
         force_ref = b["force_ref"]
         target_energies = b["target_energies"].view(-1)
         stress_ref, extras = b["stress_ref"], b["extras"]
+        total_charge = (
+            extras.get("total_charge", pos.new_zeros(cell.size(0)))
+            if isinstance(extras, dict) else pos.new_zeros(cell.size(0))
+        )
+        total_charge = total_charge.to(device=self.device, dtype=pos.dtype).reshape(-1)
         dispersion_edges = self._dispersion_edges_for_batch(pos, batch_idx, cell, extras)
         if training:
             self._record_dispersion_graph_observation(batch_idx, cell, dispersion_edges)
@@ -1001,6 +1042,13 @@ class ForceTrainer:
         atom_mask = None
         if isinstance(extras, dict) and torch.is_tensor(extras.get("atom_mask", None)):
             atom_mask = extras["atom_mask"].to(device=self.device, dtype=pos.dtype).view(-1)
+        force_mask = None
+        if isinstance(extras, dict) and torch.is_tensor(extras.get("force_mask", None)):
+            force_mask = extras["force_mask"].to(device=self.device, dtype=torch.bool).view(-1)
+            if force_mask.numel() != pos.shape[0]:
+                raise ValueError(
+                    f"force_mask must contain one value per atom: {force_mask.numel()} != {pos.shape[0]}"
+                )
 
         def _mol_sum(x):
             if atom_mask is not None:
@@ -1034,6 +1082,7 @@ class ForceTrainer:
                             edge_dst,
                             edge_shifts,
                             cell,
+                            total_charge,
                             dispersion_edge_src=None if dispersion_edges is None else dispersion_edges[0],
                             dispersion_edge_dst=None if dispersion_edges is None else dispersion_edges[1],
                             dispersion_edge_shifts=None if dispersion_edges is None else dispersion_edges[2],
@@ -1046,6 +1095,7 @@ class ForceTrainer:
                             edge_dst,
                             edge_shifts,
                             cell,
+                            total_charge,
                             dispersion_edges,
                         )
                     else:
@@ -1058,6 +1108,7 @@ class ForceTrainer:
                             edge_dst,
                             edge_shifts,
                             cell,
+                            total_charge,
                             strain=strain0,
                             dispersion_edge_src=None if dispersion_edges is None else dispersion_edges[0],
                             dispersion_edge_dst=None if dispersion_edges is None else dispersion_edges[1],
@@ -1072,6 +1123,7 @@ class ForceTrainer:
                         edge_dst,
                         edge_shifts,
                         cell,
+                        total_charge,
                         dispersion_edge_src=None if dispersion_edges is None else dispersion_edges[0],
                         dispersion_edge_dst=None if dispersion_edges is None else dispersion_edges[1],
                         dispersion_edge_shifts=None if dispersion_edges is None else dispersion_edges[2],
@@ -1108,6 +1160,7 @@ class ForceTrainer:
                 edge_dst,
                 edge_shifts,
                 cell_in,
+                total_charge=total_charge,
                 **self._model_dispersion_kwargs(dispersion_edges),
             )
             E_per_atom = out[0] if isinstance(out, tuple) else out
@@ -1125,12 +1178,17 @@ class ForceTrainer:
         force_ref_scaled = force_ref * self.force_shift_value
 
         if atom_mask is not None:
-            mb = atom_mask.bool()
-            f_pred_l, force_ref_l = f_pred[mb], force_ref_scaled[mb]
+            atom_loss_mask = atom_mask.bool()
             num_atoms_per_mol = scatter(atom_mask, batch_idx, dim=0, reduce="sum")
         else:
-            f_pred_l, force_ref_l = f_pred, force_ref_scaled
+            atom_loss_mask = torch.ones(pos.shape[0], device=self.device, dtype=torch.bool)
             num_atoms_per_mol = scatter(torch.ones_like(batch_idx), batch_idx, dim=0, reduce="sum")
+
+        if force_mask is not None:
+            atom_loss_mask = atom_loss_mask & force_mask
+        if not bool(atom_loss_mask.any().item()):
+            raise ValueError("force_mask selects no atoms in the batch")
+        f_pred_l, force_ref_l = f_pred[atom_loss_mask], force_ref_scaled[atom_loss_mask]
 
         force_loss = self._loss_term(f_pred_l, force_ref_l)
 
@@ -1342,11 +1400,37 @@ class ForceTrainer:
             if "optimizer_state_dict" not in ckpt:
                 raise KeyError(f"{path} does not contain optimizer_state_dict")
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if self._scheduler is not None and isinstance(ckpt.get("scheduler_state_dict"), dict):
+                self._scheduler.load_state_dict(ckpt["scheduler_state_dict"])
             for group in self.optimizer.param_groups:
                 for key, value in list(group.items()):
                     if torch.is_tensor(value):
                         group[key] = value.to(self.device)
             self.global_step = int(ckpt.get("global_step", 0))
+            scheduler_progress = ckpt.get("scheduler_progress_state")
+            if isinstance(scheduler_progress, dict):
+                saved_kind = str(scheduler_progress.get("kind", self._scheduler_kind))
+                if saved_kind != self._scheduler_kind:
+                    raise ValueError(
+                        "checkpoint scheduler kind does not match the configured scheduler: "
+                        f"{saved_kind!r} != {self._scheduler_kind!r}"
+                    )
+                self._post_warmup_step = int(
+                    scheduler_progress.get("post_warmup_step", self._post_warmup_step)
+                )
+                if self._scheduler_kind == "cosine":
+                    self._cosine_total_steps = int(
+                        scheduler_progress.get("cosine_total_steps", self._cosine_total_steps)
+                    )
+            elif self._scheduler_kind == "cosine":
+                # Legacy checkpoints predate scheduler_progress_state.  Their optimizer LR is
+                # correct, but leaving this counter at zero makes the first resumed batch jump
+                # back to the initial LR.  global_step is the exact number of completed batch
+                # updates, so it reconstructs the custom per-batch cosine position.
+                self._post_warmup_step = max(0, self.global_step - self.warmup_batches)
+            self._post_warmup_step = max(
+                0, min(self._post_warmup_step, self._cosine_total_steps)
+            )
             start_epoch = int(ckpt.get("epoch", -1)) + 1
             if isinstance(ckpt.get("e3trans_ema_state_dict"), dict):
                 self._ema_state = {
@@ -1371,11 +1455,8 @@ class ForceTrainer:
             self._restore_dispersion_graph_observation(
                 ckpt.get("training_hyperparameters", {}).get("dispersion_training_graph_observation", None)
             )
-            log.warning(
-                "resumed optimizer/global_step from %s at epoch=%d step=%d; "
-                "scheduler history is not serialized, so stateful schedulers resume approximately",
-                path, start_epoch, self.global_step,
-            )
+            log.info("resumed optimizer/scheduler/global_step from %s at epoch=%d step=%d",
+                     path, start_epoch, self.global_step)
         else:
             log.info("loaded model weights from %s", path)
         return start_epoch
@@ -1609,6 +1690,12 @@ class ForceTrainer:
             "global_step": int(self.global_step),
             "e3trans_state_dict": self._raw_model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
+            "scheduler_state_dict": self._scheduler.state_dict() if self._scheduler is not None else None,
+            "scheduler_progress_state": {
+                "kind": self._scheduler_kind,
+                "post_warmup_step": int(self._post_warmup_step),
+                "cosine_total_steps": int(self._cosine_total_steps),
+            },
             "dtype": str(self.dtype).replace("torch.", ""),
             "max_radius": float(self.max_radius),
             "tensor_product_mode": self.tensor_product_mode,

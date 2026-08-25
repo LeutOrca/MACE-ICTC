@@ -147,6 +147,9 @@ def collate_fn_h5(batch_list):
         "polarizability_per_atom",
         "quadrupole_per_atom",
         "born_effective_charge_per_atom",
+        # Optional physical force-label mask. Unlike atom_mask, this does not remove
+        # atoms from energies, graph topology, or long-range source construction.
+        "force_mask",
         # node-padding mask (pad_nodes_to_max): concatenated per-node like a label so it
         # rides through to the trainer, which uses it to zero dummy-atom energy + exclude
         # dummies from loss denominators. Per-frame offsets work unchanged because pos is
@@ -180,7 +183,7 @@ def collate_fn_h5(batch_list):
         _append_dispersion_edges(extras_lists, data, node_offset - num_nodes)
 
         # Optional extras (graph-level Cartesian labels / global tensors)
-        for k in ("charge", "fidelity_id", "dipole", "magnetic_moment", "polarizability", "quadrupole", "external_field", "magnetic_field"):
+        for k in ("total_charge", "charge", "fidelity_id", "dipole", "magnetic_moment", "polarizability", "quadrupole", "external_field", "magnetic_field"):
             if k in data:
                 extras_lists.setdefault(k, []).append(data[k])
                 extras_masks.setdefault(k, []).append(torch.tensor(True))

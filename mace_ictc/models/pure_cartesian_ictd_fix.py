@@ -1002,6 +1002,27 @@ def _cueq_o3_irreps(channels: int, lmax: int):
     return cue.Irreps(_cueq_o3_e3nn_group(), " + ".join(terms))
 
 
+def _ensure_cueq_torch_compatibility() -> None:
+    """Bridge the cuEq 0.10 tracing probe to the PyTorch 2.6 API name.
+
+    cuEquivariance 0.10.0 calls ``torch.fx._symbolic_trace.is_fx_symbolic_tracing``.
+    PyTorch 2.6 exposes the same internal flag as ``is_fx_tracing`` instead.  The
+    fallback is intentionally a narrow alias: it changes no tracing behavior and
+    keeps the optional cuEq path usable without pinning or replacing the project
+    environment.
+    """
+    symbolic_trace = torch.fx._symbolic_trace
+    if hasattr(symbolic_trace, "is_fx_symbolic_tracing"):
+        return
+    is_fx_tracing = getattr(symbolic_trace, "is_fx_tracing", None)
+    if is_fx_tracing is None:
+        raise RuntimeError(
+            "cuEquivariance requires torch.fx._symbolic_trace.is_fx_symbolic_tracing "
+            "or its is_fx_tracing equivalent"
+        )
+    symbolic_trace.is_fx_symbolic_tracing = is_fx_tracing
+
+
 class CueqMaceSymmetricContractionSO3(nn.Module):
     """MACE symmetric contraction accelerated by cuEquivariance.
 
@@ -1036,6 +1057,7 @@ class CueqMaceSymmetricContractionSO3(nn.Module):
 
         try:
             import cuequivariance as cue
+            _ensure_cueq_torch_compatibility()
             import cuequivariance_torch as cuet
         except Exception as exc:  # pragma: no cover - optional accelerator dependency
             raise RuntimeError(
@@ -2142,6 +2164,7 @@ class PureCartesianICTDFix(nn.Module):
         long_range_dispersion: bool = False,
         long_range_dispersion_mode: str | None = None,
         dispersion_cutoff: float = 8.0,
+        dispersion_switch_start: float = 0.0,
         dispersion_max_num_neighbors: int | None = None,
         dispersion_neighbor_method: str = "auto",
         dispersion_bruteforce_threshold: int = 1024,
@@ -2221,6 +2244,7 @@ class PureCartesianICTDFix(nn.Module):
         energy_output_scale_enabled: bool = False,
         energy_output_shift: float = 0.0,
         energy_output_shift_enabled: bool = False,
+        total_charge_conditioning: bool = False,
     ):
         super().__init__()
         if embed_size is None:
@@ -2387,6 +2411,14 @@ class PureCartesianICTDFix(nn.Module):
         self.register_buffer("atomic_number_to_index", atomic_number_to_index, persistent=False)
 
         self.node_embedding = nn.Linear(self.num_elements, self.channels, bias=False)
+        self.total_charge_conditioning = bool(total_charge_conditioning)
+        self.total_charge_embedding = (
+            nn.Linear(1, self.channels, bias=False) if self.total_charge_conditioning else None
+        )
+        if self.total_charge_embedding is not None:
+            # Enabling conditioning starts from the identical neutral/local model,
+            # while gradients can immediately learn a shared charge embedding.
+            nn.init.zeros_(self.total_charge_embedding.weight)
         product_target_lmax = [
             self.lmax if layer_idx < self.num_interaction - 1 else 0
             for layer_idx in range(self.num_interaction)
@@ -2617,14 +2649,14 @@ class PureCartesianICTDFix(nn.Module):
         self.long_range_multipole_gate_init = float(long_range_multipole_gate_init)
         self.multipole_readout = None
         if self.long_range_module is not None and self.long_range_max_multipole_l > 0:
-            if str(long_range_reciprocal_backend) != "mesh_fft":
+            if str(long_range_boundary) != "nonperiodic" and str(long_range_reciprocal_backend) != "mesh_fft":
                 raise ValueError(
-                    "long_range_max_multipole_l>0 requires long_range_reciprocal_backend='mesh_fft' "
-                    "(only the mesh-FFT kernel exposes multipole_energy)"
+                    "periodic long_range_max_multipole_l>0 requires "
+                    "long_range_reciprocal_backend='mesh_fft'"
                 )
-            if not bool(long_range_mesh_fft_full_ewald):
+            if str(long_range_boundary) != "nonperiodic" and not bool(long_range_mesh_fft_full_ewald):
                 raise ValueError(
-                    "long_range_max_multipole_l>0 requires long_range_mesh_fft_full_ewald=True: the "
+                    "periodic long_range_max_multipole_l>0 requires long_range_mesh_fft_full_ewald=True: the "
                     "reciprocal multipole sum needs Ewald Gaussian screening for accuracy (without it "
                     "the in-cell translation error is tens of %); long_range_assignment='pcs' recommended"
                 )
@@ -2676,6 +2708,7 @@ class PureCartesianICTDFix(nn.Module):
         )
         self.long_range_dispersion = self.long_range_dispersion_mode != "none"
         self.dispersion_cutoff = float(dispersion_cutoff)
+        self.dispersion_switch_start = float(dispersion_switch_start)
         if dispersion_max_num_neighbors is not None and int(dispersion_max_num_neighbors) < 0:
             raise ValueError("dispersion_max_num_neighbors must be >= 0 or None")
         self.dispersion_max_num_neighbors = (
@@ -2699,6 +2732,7 @@ class PureCartesianICTDFix(nn.Module):
             mode=self.long_range_dispersion_mode,
             feature_dim=self.channels,
             cutoff=self.dispersion_cutoff,
+            switch_start=self.dispersion_switch_start,
             pbc=self.dispersion_pbc,
             neighbor_method=self.dispersion_neighbor_method,
             bruteforce_threshold=self.dispersion_bruteforce_threshold,
@@ -2914,6 +2948,7 @@ class PureCartesianICTDFix(nn.Module):
         sync_after_scatter: callable | None = None,
         return_physical_tensors: bool = False,
         return_reciprocal_source: bool = False,
+        total_charge: torch.Tensor | None = None,
     ):
         if return_physical_tensors:
             raise ValueError("pure-cartesian-ictd-fix does not currently support return_physical_tensors=True")
@@ -2924,6 +2959,16 @@ class PureCartesianICTDFix(nn.Module):
         pos = pos.to(dtype=dtype)
         cell = cell.to(dtype=dtype)
         edge_shifts = edge_shifts.to(dtype=dtype)
+        if total_charge is None:
+            total_charge = pos.new_zeros(cell.size(0), dtype=dtype)
+        else:
+            total_charge = total_charge.to(device=pos.device, dtype=dtype).reshape(-1)
+            if total_charge.numel() == 1 and cell.size(0) != 1:
+                total_charge = total_charge.expand(cell.size(0))
+            if total_charge.numel() != cell.size(0):
+                raise ValueError(
+                    f"total_charge must have one scalar per graph ({cell.size(0)}), got {total_charge.numel()}"
+                )
 
         if not getattr(self, "preserve_edge_order", False):
             sort_idx = torch.argsort(edge_dst)
@@ -3011,6 +3056,8 @@ class PureCartesianICTDFix(nn.Module):
         else:
             node_attrs = F.one_hot(compact_idx, num_classes=self.num_elements).to(dtype=dtype)
             h = self.node_embedding(node_attrs)
+        if self.total_charge_embedding is not None:
+            h = h + self.total_charge_embedding(total_charge.index_select(0, batch).unsqueeze(-1))
 
         layer_states: List[torch.Tensor] = []
         last_preproduct_state: torch.Tensor | None = None
@@ -3070,6 +3117,10 @@ class PureCartesianICTDFix(nn.Module):
                     "multipole long-range needs a full-SO(3) node-feature layer; none found"
                 )
             monopole, dipole, quadrupole = self.multipole_readout(mp_feat)
+            from mace_ictc.models.long_range import enforce_total_charge
+            monopole = enforce_total_charge(
+                monopole, batch, total_charge, num_graphs=cell.size(0)
+            )
             if return_reciprocal_source and self.long_range_exports_reciprocal_source:
                 # deployment: emit the packed [q|mu|Q] per-atom source for the C++ reciprocal
                 # solver (mff_reciprocal_solver) to do the long-range sum; defer the energy here.
@@ -3079,7 +3130,7 @@ class PureCartesianICTDFix(nn.Module):
             else:
                 # training/validation: compute the reciprocal multipole energy in-model.
                 long_range_energy = self.long_range_module.forward_multipole(
-                    pos, batch, cell, monopole, dipole, quadrupole
+                    pos, batch, cell, monopole, dipole, quadrupole, total_charge=total_charge
                 )
                 if long_range_energy is not None:
                     out = out + long_range_energy
@@ -3098,12 +3149,15 @@ class PureCartesianICTDFix(nn.Module):
                 # Deploy: emit ONLY the latent charge source (source_head); defer the reciprocal
                 # energy + neutralization to the C++ solver. emit_source avoids the kernel's per-graph
                 # torch.nonzero so make_fx/AOTI can trace it (forward(return_source=True) would not).
-                reciprocal_source = self.long_range_module.emit_source(lr_feat)
+                reciprocal_source = self.long_range_module.emit_source(
+                    lr_feat, batch=batch, total_charge=total_charge, num_graphs=cell.size(0)
+                )
                 long_range_energy = None
                 defer = True
             else:
                 long_range_energy = self.long_range_module(
-                    lr_feat, pos, batch, cell, edge_src=edge_src, edge_dst=edge_dst
+                    lr_feat, pos, batch, cell, edge_src=edge_src, edge_dst=edge_dst,
+                    total_charge=total_charge,
                 )
             if long_range_energy is not None and not defer:
                 out = out + long_range_energy
