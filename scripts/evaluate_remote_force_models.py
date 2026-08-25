@@ -20,6 +20,7 @@ from mace_ictc.cli.train_mbd_monitor import (
     _avg_num_neighbors_from_h5,
     build_model_from_args,
 )
+from mace_ictc.dispersion_delta import checkpoint_dispersion_spec
 from mace_ictc.evaluation.calculator import MyE3NNCalculator
 from mace_ictc.training.train_loop import _DEFAULT_E0_KEYS, _DEFAULT_E0_VALUES
 from mace_ictc.utils.checkpoint_metadata import get_checkpoint_e3_state_dict
@@ -86,10 +87,17 @@ def load_calculator(
         weights_only=False,
     )
     data_dir = checkpoint_path.parent if data_dir is None else Path(data_dir)
+    model_metadata = checkpoint.get("model_hyperparameters", {})
+    model_metadata = model_metadata if isinstance(model_metadata, dict) else {}
+    training_metadata = checkpoint.get("training_hyperparameters", {})
+    training_metadata = training_metadata if isinstance(training_metadata, dict) else {}
     parser = build_arg_parser()
     # rebuild with the exact training max_radius (checkpoint records it)
-    max_radius = float(checkpoint.get("max_radius", 5.0))
+    max_radius = float(model_metadata.get("max_radius", checkpoint.get("max_radius", 5.0)))
     disp_cutoff = float(checkpoint.get("dispersion_cutoff", 8.0))
+    channels = int(model_metadata.get("channel_in", channels))
+    num_interaction = int(model_metadata.get("num_interaction", num_interaction))
+    correlation = int(model_metadata.get("save_contraction_order", correlation))
     model_args = [
         "--data-dir", str(data_dir),
         "--channels", str(int(channels)),
@@ -103,7 +111,17 @@ def load_calculator(
         "--dtype", "float64",
         "--device", str(device),
         "--scaling", "rms_forces_scaling",
+        "--long-range-boundary", str(
+            training_metadata.get(
+                "paired_delta_boundary_condition",
+                model_metadata.get("long_range_boundary", "periodic"),
+            )
+        ),
     ]
+    dispersion_spec = (
+        None if model_name == "short_range"
+        else checkpoint_dispersion_spec(checkpoint, model_name)
+    )
     if model_name == "pairwise_c6":
         model_args += [
             "--long-range-dispersion-mode", "pairwise-c6",
@@ -113,11 +131,13 @@ def load_calculator(
         model_args += [
             "--long-range-dispersion-mode", "mbd-slq",
             "--dispersion-cutoff", str(disp_cutoff),
-            "--mbd-operator-backend", "edge_sparse",
+            "--mbd-operator-backend", dispersion_spec.operator_backend,
+            "--mbd-pme-mesh-size", str(dispersion_spec.pme_mesh_size),
+            "--mbd-pme-assignment", dispersion_spec.pme_assignment,
             "--dispersion-slq-num-probes", "8",
             "--dispersion-slq-lanczos-steps", "16",
         ]
-        if model_name == "anisotropic_mbd":
+        if dispersion_spec.mbd_anisotropic:
             model_args.append("--mbd-anisotropic")
     elif model_name != "short_range":
         raise ValueError(f"Unknown model name: {model_name}")
@@ -139,14 +159,24 @@ def load_calculator(
         int(key): float(value) for key, value in zip(keys, values)
     }
 
-    train_h5 = data_dir / "processed_train.h5"
-    avg_num_neighbors = _avg_num_neighbors_from_h5(str(train_h5))
-    scale, shift = _atomic_inter_scale_shift_from_h5(
-        str(train_h5),
-        atomic_energy_keys=keys,
-        atomic_energy_values=values,
-        scaling=args.scaling,
+    normalization_names = (
+        "avg_num_neighbors",
+        "energy_output_scale",
+        "energy_output_shift",
     )
+    if all(name in model_metadata for name in normalization_names):
+        avg_num_neighbors = float(model_metadata["avg_num_neighbors"])
+        scale = float(model_metadata["energy_output_scale"])
+        shift = float(model_metadata["energy_output_shift"])
+    else:
+        train_h5 = data_dir / "processed_train.h5"
+        avg_num_neighbors = _avg_num_neighbors_from_h5(str(train_h5))
+        scale, shift = _atomic_inter_scale_shift_from_h5(
+            str(train_h5),
+            atomic_energy_keys=keys,
+            atomic_energy_values=values,
+            scaling=args.scaling,
+        )
     dtype = torch.float64
     model = build_model_from_args(
         args,
@@ -165,7 +195,6 @@ def load_calculator(
         f"scale={scale:.6f} shift={shift:.6f}",
         flush=True,
     )
-    max_radius = float(checkpoint.get("max_radius", 5.0))
     return MyE3NNCalculator(
         model=model,
         atomic_energies_dict=atomic_energies,

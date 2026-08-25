@@ -435,6 +435,11 @@ def build_model_from_args(args, device, dtype, ann, scale, shift, atomic_numbers
         dispersion_slq_num_probes=args.dispersion_slq_num_probes,
         dispersion_slq_lanczos_steps=args.dispersion_slq_lanczos_steps,
         mbd_operator_backend=args.mbd_operator_backend,
+        mbd_pme_mesh_size=args.mbd_pme_mesh_size,
+        mbd_pme_assignment=args.mbd_pme_assignment,
+        mbd_pme_k_norm_floor=args.mbd_pme_k_norm_floor,
+        mbd_pme_assignment_window_floor=args.mbd_pme_assignment_window_floor,
+        mbd_pme_ewald_alpha_prefactor=args.mbd_pme_ewald_alpha_prefactor,
         mbd_anisotropic_polarizability=args.mbd_anisotropic_polarizability,
     ).to(device=device, dtype=dtype)
 
