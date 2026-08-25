@@ -79,8 +79,8 @@ def load_monitored_state_dict(model: torch.nn.Module, state_dict: dict) -> None:
     """
     result = model.load_state_dict(state_dict, strict=False)
     allowed_missing = {"energy_output_scale", "energy_output_shift"}
-    missing = set(result.missing_keys)
-    unexpected = set(result.unexpected_keys)
+    missing = set(result[0])
+    unexpected = set(result[1])
     if unexpected or not missing.issubset(allowed_missing):
         raise RuntimeError(
             "unsupported checkpoint mismatch: "
