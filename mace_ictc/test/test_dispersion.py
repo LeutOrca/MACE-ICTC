@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 import importlib.util
 from types import SimpleNamespace
@@ -1332,6 +1333,12 @@ def test_mbd_torchscript_core_accepts_variable_atom_and_edge_counts():
         return (pos, A, batch, src, dst, shifts, cell, edge_vec, src, dst, shifts, edge_vec, external)
 
     core = _TorchScriptEdgeVecCore(model).eval()
+    with torch.no_grad():
+        for module in core.modules():
+            prewarm = getattr(module, "prewarm_caches", None)
+            if callable(prewarm):
+                prewarm(device=torch.device("cpu"), dtype=torch.float64)
+        _ = core(*make_inputs(5))
     traced = torch.jit.trace(core, make_inputs(5), check_trace=False, strict=False)
     for n in (4, 7):
         out = traced(*make_inputs(n))
@@ -1355,6 +1362,7 @@ def test_mbd_slq_torchscript_core_accepts_variable_atom_and_edge_counts():
     ).to(dtype=torch.float64)
     model.dispersion.term.num_probes = 3
     model.dispersion.term.lanczos_steps = 6
+    eager_model = copy.deepcopy(model)
 
     def make_inputs(n: int):
         torch.manual_seed(n + 100)
@@ -1378,12 +1386,34 @@ def test_mbd_slq_torchscript_core_accepts_variable_atom_and_edge_counts():
         return (pos, A, batch, src, dst, shifts, cell, edge_vec, src, dst, shifts, edge_vec, external)
 
     core = _TorchScriptEdgeVecCore(model).eval()
+    with torch.no_grad():
+        for module in core.modules():
+            prewarm = getattr(module, "prewarm_caches", None)
+            if callable(prewarm):
+                prewarm(device=torch.device("cpu"), dtype=torch.float64)
+        _ = core(*make_inputs(6))
     traced = torch.jit.trace(core, make_inputs(6), check_trace=False, strict=False)
     for n in (4, 8):
-        out = traced(*make_inputs(n))
+        inputs = make_inputs(n)
+        out = traced(*inputs)
         assert isinstance(out, tuple) and len(out) == 6
         assert out[0].shape == (n, 1)
         assert torch.isfinite(out[0]).all(), f"non-finite traced SLQ-MBD energy at N={n}"
+        eager_energy = eager_model(
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            inputs[3],
+            inputs[4],
+            inputs[5],
+            inputs[6],
+            precomputed_edge_vec=inputs[7],
+            dispersion_edge_src=inputs[8],
+            dispersion_edge_dst=inputs[9],
+            dispersion_edge_shifts=inputs[10],
+            precomputed_dispersion_edge_vec=inputs[11],
+        )
+        assert torch.allclose(out[0], eager_energy, atol=1e-10, rtol=1e-10)
 
 
 def test_model_complete_long_range_smoke():
@@ -1397,7 +1427,12 @@ def test_model_complete_long_range_smoke():
                 m.energy_scale.fill_(0.1)  # activate the reciprocal term (inits to 0)
 
     torch.manual_seed(1)
-    L = 8.0
+    # Keep the cell face strictly away from the 8 A dispersion cutoff.  With
+    # L == cutoff the six periodic self-images lie exactly on the hard cutoff;
+    # a rigid rotation can move their computed norms by a few ulps and change
+    # the edge set, which tests cutoff-boundary convention rather than rotational
+    # invariance of the model.
+    L = 10.0
     cell = (torch.eye(3, dtype=torch.float64) * L).reshape(1, 3, 3)
     A = torch.tensor([1, 6, 7, 8, 1, 6, 7, 8])
     n = A.numel()
@@ -1412,7 +1447,16 @@ def test_model_complete_long_range_smoke():
     assert torch.isfinite(force).all() and force.abs().sum() > 0, "bad force"
 
     R = _random_rotation(torch.float64)
-    e_r = model(pos0 @ R.T, A, batch, es, ed, sh, (cell[0] @ R.T).reshape(1, 3, 3)).sum()
+    pos_r = pos0 @ R.T
+    cell_r = (cell[0] @ R.T).reshape(1, 3, 3)
+    es_r, ed_r, sh_r = _neighbor_list(pos_r, cell_r[0], r_max=4.5)
+    assert torch.equal(es, es_r) and torch.equal(ed, ed_r) and torch.equal(sh, sh_r)
+
+    disp_edges = dispersion_neighbor_list(pos0, batch, cell, model.dispersion_cutoff, pbc=True)
+    disp_edges_r = dispersion_neighbor_list(pos_r, batch, cell_r, model.dispersion_cutoff, pbc=True)
+    assert all(torch.equal(a, b) for a, b in zip(disp_edges, disp_edges_r))
+
+    e_r = model(pos_r, A, batch, es_r, ed_r, sh_r, cell_r).sum()
     assert torch.allclose(e.detach(), e_r.detach(), atol=1e-6), (
         f"complete long-range not rotation-invariant: {(e - e_r).abs().item():.2e}"
     )
@@ -2467,6 +2511,7 @@ def test_force_trainer_makefx_with_explicit_mbd_dispersion_edges(monkeypatch):
         train_makefx_compile=True,
         require_train_makefx_compile=True,
     )
+    total_charge = torch.zeros(cell.size(0), dtype=dtype)
 
     e_fx, grad_fx = trainer._makefx_forward(
         pos,
@@ -2476,6 +2521,7 @@ def test_force_trainer_makefx_with_explicit_mbd_dispersion_edges(monkeypatch):
         edge_dst,
         edge_shifts,
         cell,
+        total_charge,
         dispersion_edge_src=disp_src,
         dispersion_edge_dst=disp_dst,
         dispersion_edge_shifts=disp_shifts.to(dtype),
@@ -2490,6 +2536,7 @@ def test_force_trainer_makefx_with_explicit_mbd_dispersion_edges(monkeypatch):
         edge_dst,
         edge_shifts,
         cell,
+        total_charge=total_charge,
         dispersion_edge_src=disp_src,
         dispersion_edge_dst=disp_dst,
         dispersion_edge_shifts=disp_shifts.to(dtype),
@@ -2732,7 +2779,7 @@ def test_mfftorch_mbd_dispersion_rejects_multi_image_runtime_cutoff():
         assert "engine_->requires_mbd_dispersion_edges()" in text
 
 
-def test_mfftorch_aoti_mbd_reciprocal_requires_fallback_guard():
+def test_mfftorch_aoti_mbd_reciprocal_selects_safe_runtime_path():
     repo = Path(__file__).resolve().parents[2]
     engine = (repo / "lammps_user_mfftorch" / "src" / "USER-MFFTORCH" / "mff_torch_engine.cpp").read_text()
     engine_h = (repo / "lammps_user_mfftorch" / "src" / "USER-MFFTORCH" / "mff_torch_engine.h").read_text()
@@ -2740,8 +2787,15 @@ def test_mfftorch_aoti_mbd_reciprocal_requires_fallback_guard():
     export_libtorch = (repo / "mace_ictc" / "cli" / "export_libtorch_core.py").read_text()
     lammps_mliap = (repo / "mace_ictc" / "interfaces" / "lammps_mliap.py").read_text()
     train_loop = (repo / "mace_ictc" / "training" / "train_loop.py").read_text()
-    assert "AOTI .pt2 combines explicit MBD dispersion edges with runtime reciprocal" in engine
-    assert "run_forward_backward(pos0, A, edge_src, edge_dst, edge_shifts, cell" in engine
+    combined_branch_start = engine.index(
+        "if (aoti_takes_dispersion_edges_arg_ && core_exports_reciprocal_source_"
+    )
+    combined_branch_end = engine.index("MFFOutputs out = run_aoti", combined_branch_start)
+    combined_branch = engine[combined_branch_start:combined_branch_end]
+    assert "if (have_ts_fallback_)" in combined_branch
+    assert "return run_forward_backward(pos0, A, edge_src, edge_dst, edge_shifts, cell" in combined_branch
+    assert "throw std::runtime_error" not in combined_branch
+    assert "outs[2].narrow(0, 0, ntot).clone().contiguous()" in engine
     assert export.count('mf.write(f"fallback {args.fallback}\\n")') >= 2
     assert "if emit_rs or use_explicit_dispersion_edges:" in export
     assert "_long_range_deploy_metadata(" in export
@@ -2796,9 +2850,9 @@ def test_mfftorch_aoti_mbd_reciprocal_requires_fallback_guard():
     assert '\\"dispersion_training_graph_rule\\"' in engine
     assert '\\"dispersion_deployment_graph_rule\\"' in engine
     assert 'parse_string_from_metadata(content, "\\"mbd_operator_backend\\""' in engine
-    assert "does not yet support mbd_operator_backend=pme_fft at deployment" in engine
-    assert "cuFFT MBD dipole-tensor matvec backend is not implemented" in export
-    assert "cuFFT MBD dipole-tensor matvec backend is not implemented" in export_libtorch
+    assert 'mbd_operator_backend_ != "pme_fft"' not in engine
+    assert 'mbd_operator_backend == "pme_fft"' in export
+    assert 'term.quadrature = "newton-schulz"' in export
     assert "const std::string& dispersion_training_graph_rule() const" in engine_h
     assert "const std::string& dispersion_deployment_graph_rule() const" in engine_h
     assert 'std::string dispersion_training_graph_rule_ = "none"' in engine_h

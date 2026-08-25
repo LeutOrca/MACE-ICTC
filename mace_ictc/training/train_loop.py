@@ -238,7 +238,9 @@ class ForceTrainer:
                 if hasattr(_m, "pd_amortize"):
                     _m.pd_amortize = False
                 if hasattr(_m, "mbd_static_batch"):
-                    _m.mbd_static_batch = True   # equal-size (bucketing-padded) graphs -> reshape, no .nonzero
+                    # Fixed-shape scatter path supports unequal graph sizes without
+                    # data-dependent nonzero/bincount outputs under make_fx.
+                    _m.mbd_static_batch = True
         self.require_train_makefx_compile = bool(require_train_makefx_compile)
         self._makefx_max_slots = int(makefx_max_slots)
         self._makefx_disabled = False
